@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0-alpha
+
+- New v0.4 engine: no more eSpeak or phoneme dictionary. Hark now reads your wake phrase directly
+  as text, with a tiny quantized Stage 1 listener and a Whisper-base Stage 2 verifier.
+- Expanded from 2 to 8 languages: German, English, Swedish, French, Spanish, Italian, Dutch and
+  Polish. The :lang tag at the end of a phrase is now optional.
+- Much lighter on CPU and faster to start (Stage 1 now runs in pure NumPy, and espeak-ng,
+  piper-tts and numba are gone).
+
 ## 0.3.5-alpha
 
 - Installs a ready-made image instead of building it on your device, so installing and updating

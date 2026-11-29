@@ -1,6 +1,6 @@
 name: "Hark Wake Word"
-description: "Type any English or German wake phrase as text — zero audio samples or training required."
-version: "0.3.5-alpha"
+description: "Type any wake phrase in 8 languages (DE, EN, SV, FR, ES, IT, NL, PL). No recordings, no training."
+version: "0.4.0-alpha"
 # Prebuilt per-architecture images (built by .github/workflows/addon.yml); nothing is built on the device.
 image: "ghcr.io/pioborgelt/{arch}-hark-addon"
 slug: "hark_wakeword"
@@ -31,9 +31,8 @@ options:
   save_debug_clips: false
 schema:
   phrases:
-    # Every phrase needs its language tag. Home Assistant shows this pattern verbatim in its
-    # error message, so it is kept short and readable; Hark validates the text itself.
-    - "match(^.+:(de|en)$)"
+    # Optional language tag (de/en/sv/fr/es/it/nl/pl); Hark v0.4 reads text directly.
+    - "match(^[^:]+(:(de|en|sv|fr|es|it|nl|pl))?$)"
   sensitivity: list(strict|balanced|sensitive)
   threads: int(1,8)
   log_near_misses: bool

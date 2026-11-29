@@ -148,3 +148,61 @@ def test_wyoming_describe_and_stream(tiny_checkpoints):
             task.cancel()
 
     asyncio.run(_run())
+
+
+def test_v4_engine_all_8_languages_and_wyoming():
+    s1_path = Path("models/hark-v4-stage1-esp-int8.pt")
+    s2_path = Path("models/hark-v4-stage2-whisper.pt")
+    if not s1_path.is_file() or not s2_path.is_file():
+        pytest.skip("Exported Hark-v4 release weights not present")
+
+    eng = HarkEngine(stage1_checkpoint=s1_path, stage2_checkpoint=s2_path, threads=2)
+    assert eng.is_v4
+    phrases = [
+        ("Hallo Kühlschrank", "de"),
+        ("Hey Jarvis", "en"),
+        ("Hej Hem", "sv"),
+        ("Bonjour Maison", "fr"),
+        ("Hola Casa", "es"),
+        ("Ciao Casa", "it"),
+        ("Hallo Huis", "nl"),
+        ("Cześć Domu", "pl"),
+    ]
+    enrolled = [eng.enroll(p, lang) for p, lang in phrases]
+    assert len(enrolled) == 8
+    for ep in enrolled:
+        assert ep.hkwp4_packet is not None and len(ep.hkwp4_packet) > 100
+        assert ep.hkwp4_unpacked is not None and ep.hkwp4_unpacked["L"] >= 4
+
+    async def _run():
+        st = HarkWyomingState(eng, enrolled)
+        srv = AsyncServer.from_uri("tcp://127.0.0.1:0")
+        task = asyncio.create_task(srv.run(functools.partial(HarkEventHandler, st)))
+        try:
+            for _ in range(30):
+                if getattr(srv, "_server", None) is not None:
+                    break
+                await asyncio.sleep(0.02)
+            port = srv._server.sockets[0].getsockname()[1]
+
+            async with AsyncTcpClient("127.0.0.1", port) as client:
+                await client.write_event(Describe().event())
+                info = Info.from_event(await client.read_event())
+                assert info.wake[0].name == "hark"
+                assert len(info.wake[0].models) == 8
+                assert {m.languages[0] for m in info.wake[0].models} == {
+                    "de", "en", "sv", "fr", "es", "it", "nl", "pl"
+                }
+
+            pcm = np.zeros(16000, dtype=np.int16).tobytes()
+            async with AsyncTcpClient("127.0.0.1", port) as client:
+                await client.write_event(Detect(names=["hallo_kuhlschrank_de"]).event())
+                await client.write_event(AudioStart(rate=16000, width=2, channels=1).event())
+                await client.write_event(AudioChunk(rate=16000, width=2, channels=1, audio=pcm).event())
+                await client.write_event(AudioStop().event())
+                reply = await client.read_event()
+                assert NotDetected.is_type(reply.type)
+        finally:
+            task.cancel()
+
+    asyncio.run(_run())

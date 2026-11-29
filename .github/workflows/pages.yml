@@ -40,7 +40,7 @@ jobs:
       - name: Install Python export dependencies
         if: hashFiles('scripts/export_web_demo.py') != ''
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends espeak-ng libsndfile1
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1
           python -m pip install --upgrade pip
           python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
             torch onnx onnxscript .

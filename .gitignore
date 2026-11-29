@@ -1,15 +1,37 @@
+# Environments & caches
+.venv/
+.venv-*/
 __pycache__/
-*.py[cod]
-*.egg-info/
-.venv*/
 .pytest_cache/
+*.egg-info/
+core
+core.*
+
+# Secrets & local config
 .env
-artifacts/
+.env.*
+
+# Datasets, checkpoints, external engine downloads & internal experiment logs
 data/
+artifacts/
+external/
 reports/
-hark-data/
+
+# Internal experiment-round scratch modules/scripts/tests
+hark/*_r[0-9]*.py
+hark/r[0-9]*.py
+scripts/*round*.py
+scripts/colab_*.py
+scripts/r[0-9]*.py
+tests/*round*.py
+tests/*_r[0-9]*.py
+
+# Exported release weights (upload as GitHub Release assets) and local add-on build inputs
 models/
-*.pt
 hark_addon/local/wheels/
 hark_addon/local/models/
+demo/models/
+demo/vendor/
+
+# Local notes for coding agents
 AGENT_NOTE*.md

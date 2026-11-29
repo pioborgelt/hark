@@ -1,9 +1,13 @@
-"""Unified two-stage streaming wake-word engine (Causal CTC Stage 1 + BiPhonemeVerifier Stage 2).
+"""Unified two-stage streaming wake-word engine.
 
-Supports zero-shot English and German text enrollment with multi-pronunciation expansion,
-shared Stage-1 acoustic encoding across multiple phrases, a short post-trigger lookahead
-ringbuffer (~320 ms) for Stage-2 bidirectional span verification, and automatic checkpoint
-downloading from GitHub Releases.
+Defaults to **Hark-v4 (100% phoneme-free, 8 languages: DE, EN, SV, FR, ES, IT, NL, PL)**:
+- Stage 1: Universal ~543 KB INT8-folded `HarkEspV4Encoder` running via pure-NumPy streaming
+  (`NumpyEspV4Stream` + `EspV4Decoder`, ~1.5 ms / 100 ms block on CPU, 0.0 score diff).
+- Stage 2: MIT `openai/whisper-base` 2.0 s audio-text verifier (`HarkV4WhisperVerifier`)
+  with memoized `CharTextEncoder` and per-candidate multi-threading.
+
+Also retains full backward compatibility when explicitly pointed at legacy v0.3 phoneme-CTC
+checkpoints (lazy-importing legacy phonemizer dependencies only when needed).
 """
 from __future__ import annotations
 
@@ -21,41 +25,51 @@ from typing import Callable, Sequence
 import numpy as np
 import torch
 
-from .audio import RATE, FeatureStream
-from .residual_acoustic_model import load_model
-from .supported_detect import Matcher
-from .text import encode, encode_multi
-from .verifier import load_verifier, score_trigger_queries
+from .audio import RATE
+from .esp_v4_model import (
+    ESP_V4_KIND,
+    CausalLogMelNorm48,
+    load_esp_v4_checkpoint,
+)
+from .v4_runtime import (
+    V4_POST_FRAMES,
+    V4_SENSITIVITY_PRESETS,
+    HarkV4Stream,
+    cache_text_encoder,
+    compile_v4_phrase,
+    resolve_v4_sensitivity,
+)
+from .v4_whisper_verifier import V4_VERIFIER_KIND, load_v4_checkpoint, normalize_phrase_v4
 
 LOGGER = logging.getLogger("hark")
 
-RELEASE_TAG = "v0.3.0-alpha"
-DEFAULT_REPO = os.environ.get("HARK_MODEL_REPO", "pioborgelt/hark")  # GitHub release fallback
-# Primary weight source: Hugging Face, pinned to an exact commit (SHA256 is checked on top).
+RELEASE_TAG = "v0.4.0-alpha"
+DEFAULT_REPO = os.environ.get("HARK_MODEL_REPO", "pioborgelt/hark")
 HF_REPO = os.environ.get("HARK_HF_REPO", "Pioborgelt/hark")
-HF_REVISION = os.environ.get("HARK_HF_REVISION", "8377ce85a4d3130cc80899c804489ad1f753b5f6")
+HF_REVISION = os.environ.get("HARK_HF_REVISION", "fdd496e10057fa06e0b19b98941656d196b0ad94")
 
 # `sha256` pins the exact release asset produced by scripts/export_release_weights.py.
 # Any file carrying a release filename (download, cache, models/) must match it.
 MODEL_SPECS = {
     "stage1": {
-        "filename": "hark-stage1-r221-h384.pt",
-        "sha256": "c095fc5431e07a939eb482d18125e446a917864a8398edc15200bff316ebe0de",
+        "filename": "hark-v4-stage1-esp-int8.pt",
+        "sha256": "0ad253d91575018150ca4f4e5c8e870f84586d68485109a848775a6725b6d359",
         "local_fallbacks": [
-            "models/hark-stage1-r221-h384.pt",
-            "artifacts/r221-cleanhybrid-20261113-071351/h384-step200000.pt",
+            "models/hark-v4-stage1-esp-int8.pt",
+            "artifacts/r234-esp-v4b/hark_esp_v4_best.pt",
         ],
     },
     "stage2": {
-        "filename": "hark-stage2-r222-v384.pt",
-        "sha256": "bbdb7928802bd04cfc0b399bfea6433dbf8ee1cf48cb59c6edf272deabcc3743",
+        "filename": "hark-v4-stage2-whisper.pt",
+        "sha256": "599628b6e3655405dc35ade347a586b5e13ed729c81fc114edf40571a2f0b361",
         "local_fallbacks": [
-            "models/hark-stage2-r222-v384.pt",
-            "artifacts/r222-verifier-20261113-071450/v384-step055000.pt",
+            "models/hark-v4-stage2-whisper.pt",
+            "artifacts/r234-v4b-whisper/hark_v4_whisper_best.pt",
         ],
     },
 }
 
+# Legacy v0.3 sensitivity presets (retained for v0.3 phoneme checkpoints & compatibility)
 SENSITIVITY_PRESETS = {
     "strict": {
         "s1_threshold": -1.10,
@@ -102,17 +116,21 @@ def calibrate_posteriors(lp: np.ndarray, temperature: float, offset: float) -> n
 
 
 def slugify_phrase(phrase: str, language: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", phrase.strip().lower()).strip("_")
+    # Transliterate common diacritics to readable ASCII slugs
+    folded = unicodedata.normalize("NFKD", phrase.strip().lower())
+    ascii_only = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_only).strip("_")
     return f"{slug}_{language}" if slug else f"wake_{language}"
 
 
-SUPPORTED_LANGUAGES = ("de", "en")
+SUPPORTED_LANGUAGES = ("de", "en", "sv", "fr", "es", "it", "nl", "pl")
+LEGACY_LANGUAGES = ("de", "en")
 _LANG_TAG = re.compile(r"^[A-Za-z]{2,3}$")
 _ALLOWED_PUNCTUATION = set(" -'\u2019.,!?")
 
 
 def _validate_phrase_text(text: str, spec: str) -> str:
-    """Hark pronounces German/English text; reject input espeak would read out as symbol names."""
+    """Validate wake phrase text (Latin scripts across Hark's 8 languages + digits/punctuation)."""
     phrase = " ".join(text.split())
     if not phrase:
         raise ValueError(f"Empty wake phrase in {spec!r}")
@@ -122,7 +140,7 @@ def _validate_phrase_text(text: str, spec: str) -> str:
         if ch.isalpha() and unicodedata.name(ch, "").startswith("LATIN"):
             continue
         raise ValueError(
-            f"Unsupported character {ch!r} in wake phrase {spec!r}; use German or English words"
+            f"Unsupported character {ch!r} in wake phrase {spec!r}; use Latin-script words"
         )
     if not any(ch.isalpha() for ch in phrase):
         raise ValueError(f"Wake phrase {spec!r} contains no letters")
@@ -130,31 +148,35 @@ def _validate_phrase_text(text: str, spec: str) -> str:
 
 
 def parse_phrase_spec(spec: str, default_language: str = "en") -> tuple[str, str]:
-    """Parse `'Okay Haus:de'`, `'de:Okay Haus'`, or `'Hey Jarvis'` -> `(phrase, lang)`.
+    """Parse `'Okay Haus:de'`, `'fr:Bonjour Maison'`, or `'Hey Jarvis'` -> `(phrase, lang)`.
 
-    A tag that looks like a language but is not `de`/`en` is an error instead of becoming part
-    of the spoken text (`'Okay Haus:fr'` would otherwise be pronounced "okay haus colon f r").
+    Accepts all 8 Hark-v4 languages (`de, en, sv, fr, es, it, nl, pl`). A trailing 2–3 letter
+    tag outside `SUPPORTED_LANGUAGES` raises `ValueError` so typos are caught early.
     """
     raw = spec.strip()
     if not raw:
         raise ValueError("Empty wake phrase specification")
     if default_language not in SUPPORTED_LANGUAGES:
-        raise ValueError(f"Unsupported language '{default_language}' (use 'en' or 'de')")
+        raise ValueError(
+            f"Unsupported language '{default_language}' (supported: {', '.join(SUPPORTED_LANGUAGES)})"
+        )
     if ":" in raw:
         text, _, tag = raw.rpartition(":")
         if _LANG_TAG.match(tag.strip()):
             lang = tag.strip().lower()
             if lang not in SUPPORTED_LANGUAGES:
                 raise ValueError(
-                    f"Unsupported language '{tag.strip()}' in {spec!r}; Hark supports ':de' and ':en'"
+                    f"Unsupported language '{tag.strip()}' in {spec!r}; "
+                    f"Hark supports {', '.join(':' + l for l in SUPPORTED_LANGUAGES)}"
                 )
             return _validate_phrase_text(text, spec), lang
         tag, _, text = raw.partition(":")
         if tag.strip().lower() in SUPPORTED_LANGUAGES:
             return _validate_phrase_text(text, spec), tag.strip().lower()
-    LOGGER.warning(
-        'No language tag on wake phrase "%s"; using %s. Write "%s:de" or "%s:en" to choose.',
-        raw, default_language, raw, raw,
+    LOGGER.debug(
+        'No language tag on wake phrase "%s"; using %s.',
+        raw,
+        default_language,
     )
     return _validate_phrase_text(raw, spec), default_language
 
@@ -176,7 +198,11 @@ def parse_phrase_list(raw: str | Sequence[str], default_language: str = "en") ->
 def resolve_sensitivity(
     sensitivity: str | float = "balanced",
     threshold_override: float | None = None,
+    *,
+    v4: bool = True,
 ) -> dict[str, float]:
+    if v4:
+        return resolve_v4_sensitivity(sensitivity, threshold_override=threshold_override)
     if isinstance(sensitivity, str) and sensitivity in SENSITIVITY_PRESETS:
         cfg = dict(SENSITIVITY_PRESETS[sensitivity])
     else:
@@ -187,7 +213,6 @@ def resolve_sensitivity(
                 f"sensitivity must be one of {tuple(SENSITIVITY_PRESETS)} or a float in [0.0, 1.0]"
             ) from exc
         val = max(0.0, min(1.0, val))
-        # 0.0 -> strict (+1.00), 0.5 -> balanced (+0.15), 1.0 -> sensitive (-0.70)
         cfg = {
             "s1_threshold": -1.05 - 0.50 * val,
             "v_weight": 0.50,
@@ -250,7 +275,7 @@ def assert_weights_only(path: str | Path) -> None:
 def _download_url(url: str, dest: Path, expected_sha256: str | None, token: str | None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    headers = {"User-Agent": "hark-ww/0.3"}
+    headers = {"User-Agent": "hark-ww/0.4"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     LOGGER.info("Downloading %s ...", url)
@@ -270,7 +295,7 @@ def _download_release_asset(
         return _download_url(hf_url, dest, expected_sha256, os.environ.get("HF_TOKEN"))
     except ChecksumError:
         raise
-    except Exception as exc:  # network / 404 / private repo: try the GitHub release instead
+    except Exception as exc:
         LOGGER.warning("Hugging Face download failed (%s); trying GitHub release", exc)
     return _download_github_asset(repo, tag, filename, dest, expected_sha256)
 
@@ -284,9 +309,8 @@ def _download_github_asset(
     url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
     LOGGER.info("Downloading %s from %s ...", filename, url)
 
-    headers = {"User-Agent": "hark-ww/0.3"}
+    headers = {"User-Agent": "hark-ww/0.4"}
     if token:
-        # Support authenticated download via GitHub API for private repos
         import json as _json
 
         api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
@@ -326,7 +350,7 @@ def resolve_checkpoints(
     stage2_path: str | Path | None = None,
     cache_dir: str | Path | None = None,
 ) -> tuple[Path, Path]:
-    """Locate Stage-1 and Stage-2 checkpoints locally or download from GitHub Releases."""
+    """Locate Stage-1 and Stage-2 checkpoints locally or download from Releases."""
     s1_arg = stage1_path or os.environ.get("HARK_STAGE1_MODEL")
     s2_arg = stage2_path or os.environ.get("HARK_STAGE2_MODEL")
     cache_root = Path(
@@ -356,7 +380,6 @@ def resolve_checkpoints(
                 resolved.append(cached)
                 continue
             except ChecksumError as exc:
-                # Truncated or stale cache entry: discard it and fetch the pinned asset again.
                 LOGGER.warning("%s; downloading again", exc)
                 cached.unlink(missing_ok=True)
         resolved.append(
@@ -380,6 +403,9 @@ class EnrolledPhrase:
     combined_threshold: float
     temperature: float
     offset: float
+    hkwp4_packet: bytes | None = None
+    hkwp4_unpacked: dict | None = None
+    engine_version: str = "v4"
 
 
 @dataclass
@@ -392,7 +418,7 @@ class PendingCandidate:
 
 
 class HarkEngine:
-    """Shared read-only Stage-1 + Stage-2 model holder; spawns lightweight `HarkStream` sessions."""
+    """Shared read-only Stage-1 + Stage-2 model holder; spawns lightweight streaming sessions."""
 
     def __init__(
         self,
@@ -402,27 +428,71 @@ class HarkEngine:
         threads: int | None = None,
         cache_dir: str | Path | None = None,
     ):
-        if threads is not None and threads > 0:
-            torch.set_num_threads(int(threads))
         s1_path, s2_path = resolve_checkpoints(stage1_checkpoint, stage2_checkpoint, cache_dir=cache_dir)
         for path in (s1_path, s2_path):
             assert_weights_only(path)
         self.device = device
         self.stage1_path = s1_path
         self.stage2_path = s2_path
-        self.stage1, self.s1_ck = load_model(str(s1_path), device=device)
-        self.stage1.eval()
-        self.verifier, self.s2_ck = load_verifier(str(s2_path), device=device)
-        self.verifier.eval()
-        self.bins = int(self.s1_ck.get("bins", 64))
-        self.s1_vocab = self.s1_ck["vocab"]
-        self.s2_vocab = self.s2_ck["vocab"]
-        self.s1_text_ver = self.s1_ck.get("text_version", "espeak-case-v2")
-        self.s2_text_ver = self.s2_ck.get("text_version", "espeak-case-v2")
-        self._warm_feats, self._warm_state = self._build_warm_state()
+
+        # Peek checkpoint kinds to choose Hark-v4 (phoneme-free) vs legacy v0.3 (phoneme-CTC)
+        s1_peek = torch.load(s1_path, map_location="cpu", weights_only=True)
+        s2_peek = torch.load(s2_path, map_location="cpu", weights_only=True)
+        is_v4_s1 = s1_peek.get("model_kind") == ESP_V4_KIND
+        is_v4_s2 = s2_peek.get("model_kind") == V4_VERIFIER_KIND
+        del s1_peek, s2_peek
+
+        if is_v4_s1 != is_v4_s2:
+            raise ValueError(
+                f"Mismatched Stage-1/Stage-2 checkpoint generations "
+                f"(stage1 v4={is_v4_s1}, stage2 v4={is_v4_s2})"
+            )
+
+        self.is_v4 = is_v4_s1
+        if self.is_v4:
+            # Stage 1 runs in pure NumPy (single-threaded); verifier uses `verifier_threads` per candidate.
+            torch.set_num_threads(1)
+            default_v_threads = int(os.environ.get("HARK_VERIFIER_THREADS", "2"))
+            self.verifier_threads = max(1, int(threads) if threads is not None and threads > 0 else default_v_threads)
+            self.stage1, self.v4_compiler, self.s1_ck = load_esp_v4_checkpoint(
+                s1_path, device=device, simulate_int8=True
+            )
+            self.bins = int(self.s1_ck.get("bins", 48))
+            self.v4_front = CausalLogMelNorm48(n_mels=self.bins)
+            self.verifier, self.s2_ck = load_v4_checkpoint(s2_path, device=device)
+            cache_text_encoder(self.verifier)
+            self.s1_vocab = None
+            self.s2_vocab = None
+            self.s1_text_ver = "utf8-v4"
+            self.s2_text_ver = "utf8-v4"
+            self._warm_feats = None
+            self._warm_state = None
+            # Warm CPU kernels once at startup so the first wake word has no cold-start spike.
+            with torch.inference_mode():
+                self.verifier.score_snippets_for_phrase(
+                    np.zeros((1, 32000), dtype=np.float32), "hey jarvis", device=self.device
+                )
+        else:
+            if threads is not None and threads > 0:
+                torch.set_num_threads(int(threads))
+            from .residual_acoustic_model import load_model
+            from .verifier import load_verifier
+
+            self.stage1, self.s1_ck = load_model(str(s1_path), device=device)
+            self.stage1.eval()
+            self.verifier, self.s2_ck = load_verifier(str(s2_path), device=device)
+            self.verifier.eval()
+            self.bins = int(self.s1_ck.get("bins", 64))
+            self.s1_vocab = self.s1_ck["vocab"]
+            self.s2_vocab = self.s2_ck["vocab"]
+            self.s1_text_ver = self.s1_ck.get("text_version", "espeak-case-v2")
+            self.s2_text_ver = self.s2_ck.get("text_version", "espeak-case-v2")
+            self._warm_feats, self._warm_state = self._build_warm_state()
 
     @torch.no_grad()
     def _build_warm_state(self) -> tuple[np.ndarray, object]:
+        from .audio import FeatureStream
+
         rng = np.random.RandomState(0)
         lead_in = (rng.randn(int(RATE * 0.48)) * 1e-4).astype(np.float32)
         fs = FeatureStream(self.bins)
@@ -467,10 +537,52 @@ class HarkEngine:
         threshold_override: float | None = None,
         multi_pronunciation: bool = True,
     ) -> EnrolledPhrase:
-        if language not in ("en", "de"):
-            raise ValueError(f"Unsupported language '{language}' (expected 'en' or 'de')")
-        cfg = resolve_sensitivity(sensitivity, threshold_override=threshold_override)
+        if self.is_v4:
+            if language not in SUPPORTED_LANGUAGES:
+                raise ValueError(
+                    f"Unsupported language '{language}' (expected one of {SUPPORTED_LANGUAGES})"
+                )
+            cfg = resolve_v4_sensitivity(sensitivity, threshold_override=threshold_override)
+            norm = normalize_phrase_v4(phrase)
+            if not norm:
+                raise ValueError(f"Empty wake phrase {phrase!r}")
+            raw_pkt, unpacked = compile_v4_phrase(self.stage1, self.v4_compiler, phrase)
+            char_len = int(unpacked["L"])
+            short_guard = cfg["short_phrase_bonus"] if char_len <= 6 else 0.0
+            enrolled = EnrolledPhrase(
+                name=name or slugify_phrase(phrase, language),
+                phrase=phrase.strip(),
+                language=language,
+                ipa_variants=(),
+                stage1_token_sets=(),
+                stage2_token_sets=(),
+                s1_threshold=float(cfg["s1_threshold"]),
+                v_weight=float(cfg["v_weight"]),
+                combined_threshold=round(float(cfg["combined_threshold"] + short_guard), 4),
+                temperature=1.0,
+                offset=0.0,
+                hkwp4_packet=raw_pkt,
+                hkwp4_unpacked=unpacked,
+                engine_version="v4",
+            )
+            LOGGER.info(
+                'Enrolled v4 phrase="%s" lang=%s name=%s chars=%d packet=%dB s1_th=%.2f comb_th=%.2f',
+                enrolled.phrase,
+                enrolled.language,
+                enrolled.name,
+                char_len,
+                len(raw_pkt),
+                enrolled.s1_threshold,
+                enrolled.combined_threshold,
+            )
+            return enrolled
 
+        # Legacy v0.3 phoneme-CTC enrollment
+        if language not in LEGACY_LANGUAGES:
+            raise ValueError(f"Legacy v0.3 engine supports only {LEGACY_LANGUAGES}, got '{language}'")
+        from .text import encode, encode_multi
+
+        cfg = resolve_sensitivity(sensitivity, threshold_override=threshold_override, v4=False)
         if language == "en" and multi_pronunciation:
             s1_seqs = encode_multi(phrase, "en", self.s1_vocab, self.s1_text_ver, "espeak-v1")
             s2_seqs = encode_multi(phrase, "en", self.s2_vocab, self.s2_text_ver, "espeak-v1")
@@ -505,9 +617,10 @@ class HarkEngine:
             combined_threshold=round(float(cfg["combined_threshold"] + short_guard), 4),
             temperature=temp,
             offset=offset,
+            engine_version="v3",
         )
         LOGGER.info(
-            'Enrolled phrase="%s" lang=%s name=%s ipa=%s threshold=%.2f',
+            'Enrolled v0.3 phrase="%s" lang=%s name=%s ipa=%s threshold=%.2f',
             enrolled.phrase,
             enrolled.language,
             enrolled.name,
@@ -522,7 +635,15 @@ class HarkEngine:
         cooldown_seconds: float = 1.2,
         lookahead_frames: int = 16,
         on_near_miss: Callable[[dict], None] | None = None,
-    ) -> "HarkStream":
+    ) -> "HarkStream | HarkV4Stream":
+        if self.is_v4:
+            return HarkV4Stream(
+                engine=self,
+                targets=targets,
+                cooldown_seconds=cooldown_seconds,
+                post_frames=V4_POST_FRAMES,
+                on_near_miss=on_near_miss,
+            )
         return HarkStream(
             engine=self,
             targets=targets,
@@ -533,7 +654,7 @@ class HarkEngine:
 
 
 class HarkStream:
-    """Stateful streaming session for one audio stream (supports 1..N enrolled phrases)."""
+    """Legacy v0.3 stateful streaming session for one audio stream (supports 1..N enrolled phrases)."""
 
     def __init__(
         self,
@@ -555,6 +676,9 @@ class HarkStream:
         self.reset()
 
     def reset(self) -> None:
+        from .audio import FeatureStream
+        from .supported_detect import Matcher
+
         self.frontend = FeatureStream(self.engine.bins)
         self.state = self.engine.clone_warm_state()
         self.global_frame = 0
@@ -563,7 +687,7 @@ class HarkStream:
         self.feat_ring = warm_f
         self.audio_ring = np.zeros(0, dtype=np.float32)
         self.max_audio_samples = RATE * 6
-        self.matchers: dict[str, list[Matcher]] = {
+        self.matchers = {
             t.name: [
                 Matcher(
                     np.asarray(tok, dtype=np.int64),
@@ -655,8 +779,10 @@ class HarkStream:
         if not ready_names:
             return []
 
+        from .verifier import score_trigger_queries
+
         queries = []
-        cand_list: list[PendingCandidate] = []
+        cand_list = []
         for name in ready_names:
             cand = self.pending.pop(name)
             if cand.end_frame - self.last_emitted_frame[name] <= self.cooldown_frames:

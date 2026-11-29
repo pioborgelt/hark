@@ -174,19 +174,22 @@ def test_phrase_specs_reject_nonsense_and_unknown_languages():
     assert parse_phrase_spec(" Hallo  Kühlschrank : DE ") == ("Hallo Kühlschrank", "de")
     assert parse_phrase_spec("de:Okay Haus") == ("Okay Haus", "de")
     assert parse_phrase_spec("Computer 3000:en") == ("Computer 3000", "en")
-    for bad in ["Okay Haus:fr", ":de", "!!!:en", "你好:en", "Привет:de", "🔥:en", "Okay:Haus"]:
+    assert parse_phrase_spec("Bonjour Maison:fr") == ("Bonjour Maison", "fr")
+    assert parse_phrase_spec("Hej Hem:sv") == ("Hej Hem", "sv")
+    assert parse_phrase_spec("Cześć Łódź:pl") == ("Cześć Łódź", "pl")
+    assert parse_phrase_spec("Hola España:es") == ("Hola España", "es")
+    assert parse_phrase_spec("Ciao Casa:it") == ("Ciao Casa", "it")
+    assert parse_phrase_spec("Hallo Huis:nl") == ("Hallo Huis", "nl")
+    for bad in ["Okay Haus:xx", ":de", "!!!:en", "你好:en", "Привет:de", "🔥:en", "Okay:Haus"]:
         with pytest.raises(ValueError):
             parse_phrase_spec(bad)
 
 
-def test_untagged_phrase_warns_about_default_language(caplog):
-    import logging
-
+def test_untagged_phrase_uses_default_language():
     from hark.streaming import parse_phrase_spec
 
-    caplog.set_level(logging.WARNING, logger="hark")
     assert parse_phrase_spec("Hallo Haus") == ("Hallo Haus", "en")
-    assert 'Write "Hallo Haus:de"' in caplog.text
+    assert parse_phrase_spec("Hallo Haus", default_language="de") == ("Hallo Haus", "de")
 
 
 def test_server_skips_invalid_and_duplicate_phrases(caplog):
@@ -196,9 +199,9 @@ def test_server_skips_invalid_and_duplicate_phrases(caplog):
 
     engine = _Engine()
     caplog.set_level(logging.WARNING, logger="wyoming_hark")
-    targets = enroll_phrases(engine, ["Okay Haus:de", "Okay Haus:fr", "bad:en", "Okay Haus:de", "Hey Jarvis:en"])
+    targets = enroll_phrases(engine, ["Okay Haus:de", "Okay Haus:xx", "bad:en", "Okay Haus:de", "Hey Jarvis:en"])
     assert [t.name for t in targets] == ["okay_haus_de", "hey_jarvis_en"]
-    assert "Skipping wake phrase \"Okay Haus:fr\"" in caplog.text
+    assert "Skipping wake phrase \"Okay Haus:xx\"" in caplog.text
     assert "Skipping wake phrase \"bad:en\"" in caplog.text
     assert "Skipping duplicate wake phrase" in caplog.text
 

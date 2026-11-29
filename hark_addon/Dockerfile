@@ -3,14 +3,13 @@
 FROM python:3.12-slim-bookworm
 
 # Released add-on versions install exactly this tag (keep in sync with config.yaml).
-ARG HARK_PIP_SPEC="hark-ww[wyoming] @ git+https://github.com/pioborgelt/hark.git@v0.3.0-alpha"
+ARG HARK_PIP_SPEC="hark-ww[wyoming] @ git+https://github.com/pioborgelt/hark.git@v0.4.0-alpha"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HARK_CACHE_DIR=/data/models
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        espeak-ng \
         git \
         libsndfile1 \
         ca-certificates \

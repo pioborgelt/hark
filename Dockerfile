@@ -9,7 +9,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HARK_THREADS=2
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        espeak-ng \
         libsndfile1 \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*

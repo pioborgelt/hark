@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hark</title>
+    <meta
+      name="description"
+      content="Type any wake phrase and test Hark live on your microphone. Private, offline, directly in your browser."
+    />
+    <meta name="theme-color" content="#090A0E" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css?v=10" />
+  </head>
+  <body>
+    <div class="drop-veil" id="dropOverlay" aria-hidden="true">
+      <div class="drop-veil-inner">Drop audio file to test</div>
+    </div>
+
+    <div class="page">
+      <header class="topbar">
+        <a class="wordmark" href="https://github.com/pioborgelt/hark" aria-label="Hark on GitHub">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2133 726" role="img" aria-label="Hark">
+            <g transform="translate(0 726) scale(1 -1)">
+              <path
+                d="M375 0V276.5Q375 315 351.5 338.25Q328 361.5 291.6224489795918 361.5Q266.8724489795918 361.5 247.6862244897959 351.0Q228.5 340.5 217.75 321.25Q207 302 207 276.5L147.5 305.5Q147.5 363 171.75 405.75Q196 448.5 238.94796954314722 472.25Q281.89593908629445 496 337.6979695431472 496Q394.5 496 437.5 472.25Q480.5 448.5 504.25 407.0Q528 365.5 528 311V0ZM54 0V726H207V0Z"
+                fill="#FFFFFF"
+              />
+              <g transform="translate(566 0)">
+                <path
+                  d="M43.9 340.7A250.0 250.0 0 1 1 260.9 492.7L268.1 354.8A112.0 112.0 0 1 0 170.9 286.8L43.9 340.7Z"
+                  fill="#FFFFFF"
+                  fill-rule="evenodd"
+                />
+                <path d="M212 243a62 62 0 1 0 124 0a62 62 0 1 0 -124 0Z" fill="#FFFFFF" fill-rule="evenodd" />
+                <path d="M388 0H541V486H388Z" fill="#FFFFFF" fill-rule="evenodd" />
+              </g>
+              <path
+                transform="translate(1155 0)"
+                d="M54 0V486H207V0ZM207 266.5 142.5 316.5Q161.5 402 206.99693251533742 449.0Q252.49386503067484 496 331.5 496Q366.5 496 393.25 485.5Q420 475 440 453L349 338Q339 349 324.19444444444446 354.75Q309.3888888888889 360.5 290 360.5Q252 360.5 229.5 337.125786163522Q207 313.751572327044 207 266.5Z"
+                fill="#FFFFFF"
+              />
+              <path
+                transform="translate(1593 0)"
+                d="M365 0 195 252 364 486H535L331 222.5L336 286L545 0ZM54 0V726H207V0Z"
+                fill="#FFFFFF"
+              />
+            </g>
+          </svg>
+        </a>
+
+        <nav class="topbar-nav" aria-label="Links">
+          <a class="nav-link" href="https://github.com/pioborgelt/hark#getting-started" target="_blank" rel="noopener">
+            Home Assistant
+          </a>
+          <a class="nav-link accent-arrow" href="https://github.com/pioborgelt/hark" target="_blank" rel="noopener">
+            GitHub
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M3 9L9 3M9 3H4.25M9 3V7.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </a>
+        </nav>
+      </header>
+
+      <main class="main">
+        <!-- Hero Wake Phrase -->
+        <section class="hero" aria-label="Wake phrase">
+          <div class="hero-kicker">
+            <span class="kicker-label">Wake phrase</span>
+          </div>
+
+          <div class="phrase-field" id="phraseField">
+            <div class="phrase-inner">
+              <input
+                id="phraseInput"
+                class="phrase-input"
+                type="text"
+                value="Hey Jarvis"
+                spellcheck="false"
+                autocomplete="off"
+                autocorrect="off"
+                placeholder="Type any wake phrase…"
+                aria-label="Wake phrase"
+              />
+              <div
+                id="alignmentDisplay"
+                class="alignment-display"
+                role="button"
+                tabindex="0"
+                aria-label="Active wake phrase, click to edit"
+                aria-live="off"
+              ></div>
+            </div>
+
+            <button
+              type="button"
+              class="phrase-action-btn"
+              id="editPhraseBtn"
+              aria-label="Edit wake phrase"
+              title="Edit wake phrase"
+            >
+              <svg class="icon-pencil" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M11.35 2.35a1.65 1.65 0 0 1 2.33 2.33L5.6 12.76l-3.1.74.74-3.1 8.11-8.05Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+              </svg>
+              <svg class="icon-clear" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+              </svg>
+              <span class="phrase-action-label" id="editPhraseLabel">Edit</span>
+            </button>
+          </div>
+
+          <p class="hero-lead">
+            Type any phrase in any language, then say it out loud. No recordings, no training.
+          </p>
+
+          <!-- Unified Audio Pill -->
+          <div class="audio-pill" id="audioPill">
+            <button type="button" class="pill-mic-btn" id="micBtn" disabled>
+              <span class="btn-dot" aria-hidden="true"></span>
+              <span id="micBtnLabel">Loading · 0%</span>
+            </button>
+
+            <div class="pill-wave-wrap">
+              <canvas id="scopeCanvas" class="pill-canvas" aria-hidden="true"></canvas>
+            </div>
+
+            <div class="pill-status" id="statePill">
+              <span id="streamStateLabel">Loading</span>
+            </div>
+          </div>
+
+          <div class="sub-actions">
+            <button type="button" class="text-action" id="uploadBtn" disabled>
+              <span>Test audio file</span>
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3 9L9 3M9 3H4.25M9 3V7.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <input type="file" id="fileInput" accept="audio/*" hidden />
+
+            <div class="feedback-line" id="statusBar">
+              <span class="status-text" id="triggerState">Preparing models…</span>
+            </div>
+          </div>
+
+          <div class="error-line" id="enrollError" role="alert"></div>
+        </section>
+
+        <!-- Open Three-Column Controls -->
+        <section class="controls-grid" aria-label="Settings and examples">
+          <div class="grid-col">
+            <div class="col-label">Examples</div>
+            <div class="presets" role="group" aria-label="Example phrases">
+              <button type="button" class="preset-btn" data-phrase="Hey Jarvis" data-lang="en">Hey Jarvis</button>
+              <button type="button" class="preset-btn" data-phrase="Hallo Kühlschrank" data-lang="de">Hallo Kühlschrank</button>
+              <button type="button" class="preset-btn" data-phrase="Okay Haus" data-lang="de">Okay Haus</button>
+              <button type="button" class="preset-btn" data-phrase="Bonjour Maison" data-lang="fr">Bonjour Maison</button>
+              <button type="button" class="preset-btn" data-phrase="Hola Casa" data-lang="es">Hola Casa</button>
+              <button type="button" class="preset-btn" data-phrase="Hej Hem" data-lang="sv">Hej Hem</button>
+              <button type="button" class="preset-btn" data-phrase="Ciao Casa" data-lang="it">Ciao Casa</button>
+              <button type="button" class="preset-btn" data-phrase="Cześć Domu" data-lang="pl">Cześć Domu</button>
+            </div>
+          </div>
+
+          <div class="grid-col">
+            <div class="col-label">Sensitivity</div>
+            <div class="inline-opts" role="radiogroup" aria-label="Sensitivity">
+              <button type="button" class="opt-btn" data-sensitivity="strict" role="radio" aria-checked="false">Strict</button>
+              <button type="button" class="opt-btn active" data-sensitivity="balanced" role="radio" aria-checked="true">Balanced</button>
+              <button type="button" class="opt-btn" data-sensitivity="sensitive" role="radio" aria-checked="false">Sensitive</button>
+            </div>
+
+            <div class="sub-row">
+              <span class="sub-label">Chime</span>
+              <button type="button" class="toggle-link active" id="chimeBtn" aria-pressed="true">On</button>
+            </div>
+          </div>
+
+          <div class="grid-col">
+            <div class="col-label">Activity</div>
+            <div class="hit-readout">
+              <span class="hit-number" id="hitCounter">0</span>
+              <span class="hit-caption" id="hitCaption">detections</span>
+            </div>
+            <button
+              type="button"
+              class="details-btn"
+              id="inspectorToggle"
+              aria-expanded="false"
+              aria-controls="inspectorDrawer"
+            >
+              <span>Diagnostics</span>
+              <svg class="chev" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+        </section>
+
+        <!-- Expandable Diagnostics -->
+        <section class="inspector" id="inspectorDrawer" hidden aria-label="Diagnostics">
+          <div class="meters">
+            <div class="meter">
+              <div class="meter-head">
+                <span>Input</span>
+                <span class="meter-val" id="rmsVal">— dB</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="rmsBar"></div></div>
+            </div>
+
+            <div class="meter">
+              <div class="meter-head">
+                <span>Stage 1</span>
+                <span class="meter-val" id="s1Val">idle</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="s1Bar"></div></div>
+            </div>
+
+            <div class="meter">
+              <div class="meter-head">
+                <span>Stage 2</span>
+                <span class="meter-val" id="s2Val">standby</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill signal" id="s2Bar"></div></div>
+            </div>
+          </div>
+
+          <div class="meta-strip">
+            <span id="thresholdReadout">thresholds: —</span>
+            <span id="variantMeta">—</span>
+          </div>
+
+          <div class="log-block">
+            <div class="log-head">
+              <span>Event log</span>
+              <button type="button" class="clear-btn" id="clearLogBtn">Clear</button>
+            </div>
+            <div class="log-empty" id="logEmpty">No detections or rejections yet.</div>
+            <div class="log-list" id="logList"></div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <span>Runs locally in your browser. Audio never leaves your device.</span>
+        <a href="https://github.com/pioborgelt/hark" target="_blank" rel="noopener">Docs &amp; source →</a>
+      </footer>
+    </div>
+
+    <script type="module" src="./app.js?v=10"></script>
+  </body>
+</html>

@@ -35,11 +35,11 @@ No, both can run side by side. Each assistant uses one of them, and neither open
 
 Open the Hark app and look at the Log tab (Protokoll). What you see there tells you where it's stuck:
 
-- **Nothing after `listening on tcp://...`**: Home Assistant isn't sending any audio to Hark. The next question is for you.
-- **`Audio stream started, listening for: "..."`**: audio arrives and Hark is listening for that phrase. If it's the wrong one, see [It listens for the wrong phrase](#it-listens-for-the-wrong-phrase).
-- **`Listening: ... peak level -60 dBFS` or `nearly silent`**: the microphone is muted or extremely quiet. Check the mute switch on your satellite.
-- **`Near-miss rejected by Stage-2 ... combined=0.12 < 0.15`**: that one was close. Try the `sensitive` setting, say the phrase the way you typed it, or pick a longer phrase.
-- **`DETECTED: ...` but nothing happens**: Hark did its part, something later in the pipeline failed. Usually that's speech-to-text, see below.
+- **Nothing after "listening on tcp://..."**: Home Assistant isn't sending any audio to Hark. The next question is for you.
+- **"Audio stream started, listening for: ..."**: audio arrives and Hark is listening for that phrase. If it's the wrong one, see [It listens for the wrong phrase](#it-listens-for-the-wrong-phrase).
+- **"Listening: ... peak level -60 dBFS" or "nearly silent"**: the microphone is muted or extremely quiet. Check the mute switch on your satellite.
+- **"Near-miss rejected by Stage-2 ... combined=2.12 < 2.30"**: that one was close. Try the sensitive setting, say the phrase clearly, or pick a slightly longer phrase.
+- **"DETECTED: ..." but nothing happens**: Hark did its part, something later in the pipeline failed. Usually that's speech-to-text, see below.
 
 ### The log never says "Audio stream started"
 
@@ -71,7 +71,7 @@ actions:
 mode: single
 ```
 
-Hark starts before Home Assistant itself, so it's ready when satellites connect. The Whisper app starts later though, which is why you still need the automation after a reboot. ESPHome satellites behave better here: on a ReSpeaker Lite with the Hark firmware, streaming comes back on its own after a Home Assistant restart (and backs off cleanly if Hark is temporarily down instead of getting stuck).
+Hark starts before Home Assistant itself, so it's ready when satellites connect. The Whisper app starts later though, which is why you still need the automation after a reboot. I haven't tried ESPHome devices like the Voice PE yet. If you have one, I'd love to know whether it recovers on its own.
 
 ### The first word of my command is missing ("...time is it?")
 
@@ -86,21 +86,21 @@ Home Assistant uses exactly one wake word per assistant, and it preselects the f
 
 ### It goes off during normal conversation
 
-Set the sensitivity to `strict`, and prefer phrases with three or four syllables that nobody says in passing ("Hallo Kühlschrank", "Hey Jarvis") over something like "Okay Haus". If you turn on "Log near misses", the log shows you how close each false trigger was.
+Set the sensitivity to strict, and prefer phrases with three or four syllables that nobody says in passing ("Hallo Kühlschrank", "Hey Jarvis") over something like "Okay Haus". If you turn on "Log near misses", the log shows you how close each false trigger was.
 
 ### What do strict, balanced and sensitive actually do?
 
-They move the score threshold: 0.85 for `strict`, 0.15 for `balanced` and -0.45 for `sensitive`. Very short phrases (five sounds or fewer) automatically get a stricter threshold. The near-miss lines in the log show the score next to the threshold, like `combined=0.84 < 0.85`.
+They move the score threshold: 3.05 for strict, 2.30 for balanced and 2.15 (with a looser first stage for short or noisy phrases) for sensitive. Very short phrases automatically get a slightly stricter threshold so random words don't set it off. The near-miss lines in the log show the score next to the threshold, like combined=2.12 < 2.30.
 
 ## Phrases
 
 ### How do I write a phrase?
 
-The text, a colon and the language: `Hallo Kühlschrank:de` or `Hey Jarvis:en`. The language decides how it's pronounced. `Hallo Haus:en` gets pronounced like English "Hallo House", which won't work well if you say it in German.
+Just type the text, like "Hallo Kühlschrank", "Hey Jarvis" or "Hej Hem". You can still add an optional language tag at the end (:de, :en, :sv, :fr, :es, :it, :nl or :pl) like "Hallo Kühlschrank:de", but as of v0.4 Hark reads the text directly and doesn't need it anymore.
 
-### Saving fails with "does not match regular expression ^.+:(de|en)$"
+### Saving fails with "does not match regular expression"
 
-One of your phrases is missing the `:de` or `:en` at the end. Add it and save again.
+Check that you don't have a stray colon in the phrase, or if you used a language tag at the end, that it's one of :de, :en, :sv, :fr, :es, :it, :nl or :pl. When in doubt, just leave the tag off.
 
 ### Which phrases work best?
 
@@ -108,7 +108,7 @@ Three or four syllables with clear consonants, like "Hallo Kühlschrank", "Hey J
 
 ### Can I use other languages, umlauts or numbers?
 
-Umlauts and ß are fine, and numbers get read out ("Computer 3000"). Other languages and alphabets (French, Cyrillic, Chinese, emoji) are rejected with an error in the log. The model only knows German and English sounds.
+Hark v0.4 works across 8 languages: German, English, Swedish, French, Spanish, Italian, Dutch and Polish. Umlauts, ß and accents are all fine (and since there's no phoneme dictionary anymore, made-up names and nerd references work too). Non-Latin scripts like Cyrillic or Chinese, and emoji, aren't supported.
 
 ### I added a phrase but it's not in the assistant's list
 
@@ -128,7 +128,7 @@ The update restarts Hark, and Linux satellites go quiet until you reload them. S
 
 ### Does Hark run on my ESP32 or Voice PE?
 
-No, Hark runs on your Home Assistant machine and the satellite streams its audio there. Voice PE and ReSpeaker Lite need the Hark firmware for that ([ESP32 satellites](ESP32_SATELLITE.md)), which adds a "Wake word engine location" switch to set to "In Home Assistant". Devices like the ESP32-S3-Box or M5Stack Atom Echo already have that setting. If you use `wyoming-satellite` on a Raspberry Pi or Linux PC, run it without a local wake word service.
+No, Hark runs on your Home Assistant machine and the device streams its audio there. On a Home Assistant Voice PE or another ESPHome device, set the wake word location to "In Home Assistant" instead of "On device". If you use `wyoming-satellite` on a Raspberry Pi or Linux PC, run it without a local wake word service.
 
 ### Can I use several phrases at once?
 
@@ -144,7 +144,7 @@ One more thing about that dialog that caught me: the port is prefilled with 0, s
 
 ### The container runs, but Home Assistant can't connect
 
-Check `docker logs wyoming-hark`. It should end with `listening on tcp://0.0.0.0:10400`. On the very first start Hark downloads about 31 MB of model weights, and the port only opens after that. Also make sure the port is published (`-p 10400:10400`) and no firewall is in the way. Small thing: the timestamps in the container log are UTC.
+Check `docker logs wyoming-hark`. It should end with "listening on tcp://0.0.0.0:10400". On the very first start Hark downloads about 108 MB of model weights, and the port only opens after that. Also make sure the port is published (-p 10400:10400) and no firewall is in the way. Small thing: the timestamps in the container log are UTC.
 
 ### Where are the weights, debug clips and settings?
 

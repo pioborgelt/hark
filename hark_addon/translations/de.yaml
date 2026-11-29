@@ -2,8 +2,9 @@ configuration:
   phrases:
     name: Aktivierungswörter (Wake-Words)
     description: >-
-      Eine Phrase pro Eintrag, mit :de (Deutsch) oder :en (Englisch) am Ende, z. B.
-      "Hallo Computer:de" oder "Hey Jarvis:en". Danach unter Einstellungen → Sprachassistenten als Aktivierungswort auswählen.
+      Eine Phrase pro Eintrag, optional mit Sprach-Tag (:de, :en, :sv, :fr, :es, :it, :nl, :pl),
+      z. B. "Hallo Computer:de", "Hey Jarvis:en" oder einfach "Okay Haus". Danach unter
+      Einstellungen → Sprachassistenten als Aktivierungswort auswählen.
   sensitivity:
     name: Empfindlichkeit
     description: >-

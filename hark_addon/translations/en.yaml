@@ -2,8 +2,9 @@ configuration:
   phrases:
     name: Wake phrases
     description: >-
-      One phrase per entry, ending in :de (German) or :en (English), e.g. "Hallo Computer:de" or
-      "Hey Jarvis:en". Add a phrase, then pick it in your voice assistant.
+      One phrase per entry, with an optional language tag (:de, :en, :sv, :fr, :es, :it, :nl, :pl),
+      e.g. "Hallo Computer:de", "Hey Jarvis:en", or plain "Okay Haus". Add a phrase, then pick it
+      in your voice assistant.
   sensitivity:
     name: Sensitivity
     description: >-

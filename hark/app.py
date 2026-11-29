@@ -12,11 +12,12 @@ import time
 import numpy as np
 
 from .audio import RATE, read_audio
-from .streaming import HarkEngine, parse_phrase_list, parse_phrase_spec
-from .text import phones
+from .streaming import SUPPORTED_LANGUAGES, HarkEngine, parse_phrase_list, parse_phrase_spec
 
 
 def _cmd_phones(args: argparse.Namespace) -> int:
+    from .text import phones
+
     for raw in args.phrases:
         phrase_txt, lang = parse_phrase_spec(raw, default_language=args.language)
         base_ipa = "".join(phones(phrase_txt, lang, "espeak-case-v2", "espeak-v1"))
@@ -163,9 +164,9 @@ def _cmd_listen(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hark",
-        description="Hark: Zero-shot text-enrolled EN/DE streaming wake-word engine.",
+        description="Hark: Zero-shot phoneme-free multilingual streaming wake-word engine.",
     )
-    p.add_argument("--version", action="version", version="hark 0.3.0-alpha")
+    p.add_argument("--version", action="version", version="hark 0.4.0-alpha")
     sub = p.add_subparsers(dest="command", required=True)
 
     def _add_common(sp: argparse.ArgumentParser) -> None:
@@ -175,9 +176,15 @@ def build_parser() -> argparse.ArgumentParser:
             action="append",
             dest="phrases",
             required=True,
-            help='Wake phrase with optional :en / :de tag, e.g. "Okay Haus:de" (repeatable)',
+            help='Wake phrase with optional language tag, e.g. "Okay Haus:de" or "Hej Hem:sv" (repeatable)',
         )
-        sp.add_argument("--language", "-l", choices=["en", "de"], default="en", help="Default language if untagged")
+        sp.add_argument(
+            "--language",
+            "-l",
+            choices=list(SUPPORTED_LANGUAGES),
+            default="en",
+            help="Default language if untagged",
+        )
         sp.add_argument(
             "--sensitivity",
             "-s",

@@ -19,12 +19,20 @@ from wyoming.server import AsyncEventHandler, AsyncServer
 from wyoming.wake import Detect, Detection, NotDetected
 
 from .audio import RATE
-from .streaming import EnrolledPhrase, HarkEngine, HarkStream, parse_phrase_spec, split_phrase_specs
+from .streaming import (
+    SUPPORTED_LANGUAGES,
+    EnrolledPhrase,
+    HarkEngine,
+    HarkStream,
+    parse_phrase_spec,
+    split_phrase_specs,
+)
+from .v4_runtime import HarkV4Stream
 
 LOGGER = logging.getLogger("wyoming_hark")
 STATUS_INTERVAL_SECONDS = 60.0
 QUIET_PEAK_DBFS = -50.0
-VERSION = "0.3.0-alpha"
+VERSION = "0.4.0-alpha"
 
 
 class HarkWyomingState:
@@ -75,7 +83,7 @@ class HarkWyomingState:
             wake=[
                 WakeProgram(
                     name="hark",
-                    description="Zero-shot text-enrolled EN/DE two-stage wake-word engine",
+                    description="Zero-shot phoneme-free wake-word engine (8 languages: DE, EN, SV, FR, ES, IT, NL, PL)",
                     attribution=attribution,
                     installed=True,
                     version=VERSION,
@@ -342,7 +350,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--default-language",
-        choices=["en", "de"],
+        choices=list(SUPPORTED_LANGUAGES),
         default=os.environ.get("HARK_LANGUAGE", "en"),
     )
     p.add_argument(

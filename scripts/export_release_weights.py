@@ -2,11 +2,11 @@
 
 Usage (from the repo root):
     python scripts/export_release_weights.py \
-        --stage1 artifacts/r221-cleanhybrid-20261113-071351/h384-step200000.pt \
-        --stage2 artifacts/r222-verifier-20261113-071450/v384-step055000.pt
+        --stage1 artifacts/r234-esp-v4b/hark_esp_v4_best.pt \
+        --stage2 artifacts/r234-v4b-whisper/hark_v4_whisper_best.pt
 
 Writes `models/<release filename>` for both stages. Upload exactly these files as
-GitHub Release assets and keep the printed hashes in `hark.streaming.MODEL_SPECS`.
+release assets and keep the printed hashes in `hark.streaming.MODEL_SPECS`.
 """
 from __future__ import annotations
 
@@ -20,12 +20,15 @@ from hark.streaming import MODEL_SPECS
 
 # Training-run arguments are not needed for inference and are not part of the release.
 DROP_KEYS = {"args", "best"}
+STATE_DICT_KEYS = ("model", "esp_model", "query_compiler")
 
 
 def export(src: Path, dest: Path) -> str:
     ck = torch.load(src, map_location="cpu", weights_only=True)
     slim = {k: v for k, v in ck.items() if k not in DROP_KEYS}
-    slim["model"] = {k: t.detach().contiguous().clone() for k, t in ck["model"].items()}
+    for sd_key in STATE_DICT_KEYS:
+        if sd_key in ck and isinstance(ck[sd_key], dict):
+            slim[sd_key] = {k: t.detach().contiguous().clone() for k, t in ck[sd_key].items()}
     dest.parent.mkdir(parents=True, exist_ok=True)
     torch.save(slim, dest)
     # The release file must load without pickled code.
