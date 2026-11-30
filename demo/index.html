@@ -13,12 +13,13 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500&family=Outfit:wght@300;400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css?v=10" />
+    <link rel="stylesheet" href="./styles.css?v=21" />
   </head>
   <body>
+    <canvas id="bgField" class="bg-field" aria-hidden="true"></canvas>
     <div class="drop-veil" id="dropOverlay" aria-hidden="true">
       <div class="drop-veil-inner">Drop audio file to test</div>
     </div>
@@ -56,6 +57,9 @@
         </a>
 
         <nav class="topbar-nav" aria-label="Links">
+          <a class="nav-link" href="./firmware/" target="_blank" rel="noopener">
+            ESP32
+          </a>
           <a class="nav-link" href="https://github.com/pioborgelt/hark#getting-started" target="_blank" rel="noopener">
             Home Assistant
           </a>
@@ -69,12 +73,7 @@
       </header>
 
       <main class="main">
-        <!-- Hero Wake Phrase -->
         <section class="hero" aria-label="Wake phrase">
-          <div class="hero-kicker">
-            <span class="kicker-label">Wake phrase</span>
-          </div>
-
           <div class="phrase-field" id="phraseField">
             <div class="phrase-inner">
               <input
@@ -116,8 +115,19 @@
           </div>
 
           <p class="hero-lead">
-            Type any phrase in any language, then say it out loud. No recordings, no training.
+            Type any phrase, then say it out loud.
           </p>
+
+          <div class="try-strip" role="group" aria-label="Example phrases">
+            <button type="button" class="preset-btn" data-phrase="Hey Jarvis" data-lang="en">Hey Jarvis</button>
+            <button type="button" class="preset-btn" data-phrase="Hallo Kühlschrank" data-lang="de">Hallo Kühlschrank</button>
+            <button type="button" class="preset-btn" data-phrase="Okay Haus" data-lang="de">Okay Haus</button>
+            <button type="button" class="preset-btn" data-phrase="Bonjour Maison" data-lang="fr">Bonjour Maison</button>
+            <button type="button" class="preset-btn" data-phrase="Hola Casa" data-lang="es">Hola Casa</button>
+            <button type="button" class="preset-btn" data-phrase="Hej Hem" data-lang="sv">Hej Hem</button>
+            <button type="button" class="preset-btn" data-phrase="Ciao Casa" data-lang="it">Ciao Casa</button>
+            <button type="button" class="preset-btn" data-phrase="Cześć Domu" data-lang="pl">Cześć Domu</button>
+          </div>
 
           <!-- Unified Audio Pill -->
           <div class="audio-pill" id="audioPill">
@@ -135,72 +145,47 @@
             </div>
           </div>
 
-          <div class="sub-actions">
-            <button type="button" class="text-action" id="uploadBtn" disabled>
-              <span>Test audio file</span>
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                <path d="M3 9L9 3M9 3H4.25M9 3V7.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </button>
-            <input type="file" id="fileInput" accept="audio/*" hidden />
+          <!-- Clean single utility row (no uppercase labels) -->
+          <div class="utility-bar">
+            <div class="utility-left">
+              <button type="button" class="text-action" id="uploadBtn" disabled>
+                <span>Test audio file</span>
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3 9L9 3M9 3H4.25M9 3V7.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+              <input type="file" id="fileInput" accept="audio/*" hidden />
 
-            <div class="feedback-line" id="statusBar">
-              <span class="status-text" id="triggerState">Preparing models…</span>
+              <span class="utility-sep" aria-hidden="true">·</span>
+
+              <div class="feedback-line" id="statusBar">
+                <span class="status-text" id="triggerState">Preparing models…</span>
+              </div>
+            </div>
+
+            <div class="utility-right">
+              <div class="sens-group" role="radiogroup" aria-label="Sensitivity">
+                <button type="button" class="opt-btn" data-sensitivity="strict" role="radio" aria-checked="false">Strict</button>
+                <button type="button" class="opt-btn active" data-sensitivity="balanced" role="radio" aria-checked="true">Balanced</button>
+                <button type="button" class="opt-btn" data-sensitivity="sensitive" role="radio" aria-checked="false">Sensitive</button>
+              </div>
+
+              <button
+                type="button"
+                class="text-toggle"
+                id="inspectorToggle"
+                aria-expanded="false"
+                aria-controls="inspectorDrawer"
+              >Details</button>
             </div>
           </div>
+
+          <p class="slow-hint" id="slowHint" hidden>
+            This browser runs scripts without a JIT compiler (for example iOS Lockdown Mode), so detections
+            arrive a few seconds late.
+          </p>
 
           <div class="error-line" id="enrollError" role="alert"></div>
-        </section>
-
-        <!-- Open Three-Column Controls -->
-        <section class="controls-grid" aria-label="Settings and examples">
-          <div class="grid-col">
-            <div class="col-label">Examples</div>
-            <div class="presets" role="group" aria-label="Example phrases">
-              <button type="button" class="preset-btn" data-phrase="Hey Jarvis" data-lang="en">Hey Jarvis</button>
-              <button type="button" class="preset-btn" data-phrase="Hallo Kühlschrank" data-lang="de">Hallo Kühlschrank</button>
-              <button type="button" class="preset-btn" data-phrase="Okay Haus" data-lang="de">Okay Haus</button>
-              <button type="button" class="preset-btn" data-phrase="Bonjour Maison" data-lang="fr">Bonjour Maison</button>
-              <button type="button" class="preset-btn" data-phrase="Hola Casa" data-lang="es">Hola Casa</button>
-              <button type="button" class="preset-btn" data-phrase="Hej Hem" data-lang="sv">Hej Hem</button>
-              <button type="button" class="preset-btn" data-phrase="Ciao Casa" data-lang="it">Ciao Casa</button>
-              <button type="button" class="preset-btn" data-phrase="Cześć Domu" data-lang="pl">Cześć Domu</button>
-            </div>
-          </div>
-
-          <div class="grid-col">
-            <div class="col-label">Sensitivity</div>
-            <div class="inline-opts" role="radiogroup" aria-label="Sensitivity">
-              <button type="button" class="opt-btn" data-sensitivity="strict" role="radio" aria-checked="false">Strict</button>
-              <button type="button" class="opt-btn active" data-sensitivity="balanced" role="radio" aria-checked="true">Balanced</button>
-              <button type="button" class="opt-btn" data-sensitivity="sensitive" role="radio" aria-checked="false">Sensitive</button>
-            </div>
-
-            <div class="sub-row">
-              <span class="sub-label">Chime</span>
-              <button type="button" class="toggle-link active" id="chimeBtn" aria-pressed="true">On</button>
-            </div>
-          </div>
-
-          <div class="grid-col">
-            <div class="col-label">Activity</div>
-            <div class="hit-readout">
-              <span class="hit-number" id="hitCounter">0</span>
-              <span class="hit-caption" id="hitCaption">detections</span>
-            </div>
-            <button
-              type="button"
-              class="details-btn"
-              id="inspectorToggle"
-              aria-expanded="false"
-              aria-controls="inspectorDrawer"
-            >
-              <span>Diagnostics</span>
-              <svg class="chev" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </button>
-          </div>
         </section>
 
         <!-- Expandable Diagnostics -->
@@ -234,25 +219,28 @@
           <div class="meta-strip">
             <span id="thresholdReadout">thresholds: —</span>
             <span id="variantMeta">—</span>
+            <span id="perfMeta">timing: start listening</span>
+            <span id="jitMeta">js speed test: —</span>
           </div>
 
           <div class="log-block">
             <div class="log-head">
-              <span>Event log</span>
               <button type="button" class="clear-btn" id="clearLogBtn">Clear</button>
             </div>
-            <div class="log-empty" id="logEmpty">No detections or rejections yet.</div>
+            <div class="log-empty" id="logEmpty">Nothing yet.</div>
             <div class="log-list" id="logList"></div>
           </div>
         </section>
       </main>
 
       <footer class="footer">
-        <span>Runs locally in your browser. Audio never leaves your device.</span>
+        <span>Runs locally in your browser. Nothing is uploaded.</span>
+
         <a href="https://github.com/pioborgelt/hark" target="_blank" rel="noopener">Docs &amp; source →</a>
       </footer>
     </div>
 
-    <script type="module" src="./app.js?v=10"></script>
+    <script type="module" src="./bg.js?v=5"></script>
+    <script type="module" src="./app.js?v=19"></script>
   </body>
 </html>

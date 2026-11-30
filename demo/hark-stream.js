@@ -1,11 +1,7 @@
-import {
-  CausalLogMelNorm48Stream,
-  EspV4Decoder,
-  WhisperLogMel80Frontend,
-  quantizeUnitToInt8,
-} from "./hark-dsp.js";
+import { CausalLogMelNorm48Stream, EspV4Decoder, quantizeUnitToInt8 } from "./hark-dsp.js";
 
 const FRAME_SAMPLES = 320; // 20 ms @ 16 kHz
+const MAX_VERIFY_QUEUE = 3;
 
 /**
  * Stateful Hark-v4 two-stage streaming wake-word session matching `hark.v4_runtime.HarkV4Stream`.
@@ -13,10 +9,22 @@ const FRAME_SAMPLES = 320; // 20 ms @ 16 kHz
  * - Stage 2: 2.0 s Whisper-Base audio-text verifier (`stage2_v4.onnx`) with 8 deterministic foils.
  */
 export class HarkWebStream {
-  constructor({ ort, s1Session, s2Session, config, target }) {
+  /**
+   * `verify(window, target)` runs Stage 2 and resolves to `{ s2Logit, melMs, s2Ms }`.
+   * With `asyncVerify` the stream does not wait for it: Stage 1 keeps running while
+   * Stage 2 works in its own worker, and verdicts arrive later through `onVerdict`.
+   * Without it (clip tests) `push`/`flush` wait and return the verdicts directly.
+   */
+  constructor({ ort, s1Session, config, target, verify, asyncVerify = false, onVerdict = null }) {
+    this.perf = { melMs: null, s2Ms: null, s2Runs: 0 };
     this.ort = ort;
     this.s1 = s1Session;
-    this.s2 = s2Session;
+    this.verify = verify;
+    this.asyncVerify = asyncVerify;
+    this.onVerdict = onVerdict;
+    this.epoch = 0;
+    this.verifyQueue = [];
+    this.verifyInFlight = false;
     this.config = config;
     this.s1Cfg = config.stage1;
     this.s2Cfg = config.stage2;
@@ -24,7 +32,6 @@ export class HarkWebStream {
     this.postFrames = this.s2Cfg.post_frames || 14;
     this.cooldownFrames = Math.max(1, Math.round((this.s2Cfg.cooldown_seconds ?? 1.2) / 0.02));
     this.maxAudioSamples = Math.max(16000 * 6, this.windowSamples * 3);
-    this.whisperFront = new WhisperLogMel80Frontend(this.s2Cfg);
     this.target = target;
     this.reset();
   }
@@ -71,6 +78,9 @@ export class HarkWebStream {
     this.globalFrame = 0;
     this.pending = [];
     this.lastEmittedFrame = -100000;
+    // drop queued Stage-2 work; a result still in flight is ignored via the epoch
+    this.epoch += 1;
+    this.verifyQueue = [];
     this._rebuildDecoder();
   }
 
@@ -139,7 +149,7 @@ export class HarkWebStream {
       nearMisses,
       frontierChars,
       bestS1Score,
-      pendingStage2: this.pending.length > 0,
+      pendingStage2: this.pending.length > 0 || this.verifyQueue.length > 0 || this.verifyInFlight,
       rmsDbfs,
     };
   }
@@ -173,7 +183,6 @@ export class HarkWebStream {
     }
     this.pending = remaining;
 
-    const { Tensor } = this.ort;
     for (const { cand, stop } of ready) {
       const startRel = Math.max(0, stop - this.windowSamples - this.audioBase);
       const endRel = Math.max(startRel, stop - this.audioBase);
@@ -185,38 +194,83 @@ export class HarkWebStream {
         win.set(slice, this.windowSamples - slice.length);
       }
 
-      const mel = this.whisperFront.compute(win);
-      const t = cand.target;
-      const s2Out = await this.s2.run({
-        log_mel: new Tensor("float32", mel.data, mel.shape),
-        all_ids: new Tensor("int64", t.allIds, [t.cohortRows, t.cohortLmax]),
-        all_lens: new Tensor("int64", t.allLens, [t.cohortRows]),
-      });
-      const s2Logit = s2Out.logit.data[0];
-      const vw = t.vWeight;
-      const combined = (1.0 - vw) * cand.s1Score + vw * s2Logit;
-      const info = {
-        name: t.name,
-        phrase: t.phrase,
-        language: t.language,
-        time: Math.round((0.025 + cand.endFrame * 0.02) * 1000) / 1000,
-        start: Math.round(cand.startFrame * 0.02 * 1000) / 1000,
-        s1_score: Math.round(cand.s1Score * 1000) / 1000,
-        s2_logit: Math.round(s2Logit * 1000) / 1000,
-        combined_score: Math.round(combined * 1000) / 1000,
-        threshold: t.combinedThreshold,
-        rms_dbfs: cand.rmsDbfs,
-      };
-      if (combined >= t.combinedThreshold) {
-        this.lastEmittedFrame = cand.endFrame;
-        detections.push(info);
-      } else {
-        nearMisses.push(info);
+      if (this.asyncVerify) {
+        this.verifyQueue.push({ cand, win });
+        // on a slow device keep only the newest few instead of building a backlog
+        while (this.verifyQueue.length > MAX_VERIFY_QUEUE) this.verifyQueue.shift();
+        continue;
       }
+
+      const res = await this.verify(win, cand.target);
+      this._recordPerf(res);
+      const info = this._verdict(cand, res.s2Logit);
+      if (info.detected) detections.push(info.info);
+      else nearMisses.push(info.info);
     }
 
+    if (this.asyncVerify) this._pumpVerify();
     this._trimAudio();
     return { detections, nearMisses };
+  }
+
+  _pumpVerify() {
+    if (this.verifyInFlight) return;
+    while (this.verifyQueue.length > 0) {
+      const { cand, win } = this.verifyQueue.shift();
+      // a detection that came back meanwhile may have put this one into cooldown
+      if (cand.endFrame - this.lastEmittedFrame <= this.cooldownFrames) continue;
+      const epoch = this.epoch;
+      this.verifyInFlight = true;
+      this.verify(win, cand.target).then(
+        (res) => {
+          this.verifyInFlight = false;
+          if (epoch === this.epoch) {
+            this._recordPerf(res);
+            const v = this._verdict(cand, res.s2Logit);
+            if (this.onVerdict) {
+              this.onVerdict({
+                detections: v.detected ? [v.info] : [],
+                nearMisses: v.detected ? [] : [v.info],
+              });
+            }
+          }
+          this._pumpVerify();
+        },
+        (err) => {
+          this.verifyInFlight = false;
+          console.error("Stage 2 failed", err);
+          this._pumpVerify();
+        }
+      );
+      return;
+    }
+  }
+
+  _recordPerf(res) {
+    this.perf.melMs = res.melMs;
+    this.perf.s2Ms = res.s2Ms;
+    this.perf.s2Runs += 1;
+  }
+
+  _verdict(cand, s2Logit) {
+    const t = cand.target;
+    const vw = t.vWeight;
+    const combined = (1.0 - vw) * cand.s1Score + vw * s2Logit;
+    const info = {
+      name: t.name,
+      phrase: t.phrase,
+      language: t.language,
+      time: Math.round((0.025 + cand.endFrame * 0.02) * 1000) / 1000,
+      start: Math.round(cand.startFrame * 0.02 * 1000) / 1000,
+      s1_score: Math.round(cand.s1Score * 1000) / 1000,
+      s2_logit: Math.round(s2Logit * 1000) / 1000,
+      combined_score: Math.round(combined * 1000) / 1000,
+      threshold: t.combinedThreshold,
+      rms_dbfs: cand.rmsDbfs,
+    };
+    const detected = combined >= t.combinedThreshold;
+    if (detected) this.lastEmittedFrame = cand.endFrame;
+    return { detected, info };
   }
 
   _trimAudio() {

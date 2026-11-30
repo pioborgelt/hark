@@ -18,12 +18,9 @@ const micBtnLabel = document.getElementById("micBtnLabel");
 const uploadBtn = document.getElementById("uploadBtn");
 const fileInput = document.getElementById("fileInput");
 const sensitivityBtns = Array.from(document.querySelectorAll(".opt-btn"));
-const chimeBtn = document.getElementById("chimeBtn");
 
 const statusBar = document.getElementById("statusBar");
 const triggerState = document.getElementById("triggerState");
-const hitCounter = document.getElementById("hitCounter");
-const hitCaption = document.getElementById("hitCaption");
 const inspectorToggle = document.getElementById("inspectorToggle");
 const inspectorDrawer = document.getElementById("inspectorDrawer");
 
@@ -109,7 +106,15 @@ const SIG_R = 104;
 const SIG_G = 148;
 const SIG_B = 255;
 
-const worker = new Worker("./worker.js?v=8");
+const worker = new Worker("./worker.js?v=12");
+// Stage 2 gets its own worker so a slow verification never stalls Stage 1 or the UI.
+// The two workers talk directly over a MessageChannel.
+const s2Worker = new Worker("./s2-worker.js?v=1");
+{
+  const channel = new MessageChannel();
+  s2Worker.postMessage({ type: "port" }, [channel.port2]);
+  worker.postMessage({ type: "s2_port" }, [channel.port1]);
+}
 
 function playTriggerChime() {
   if (!chimeEnabled) return;
@@ -266,7 +271,7 @@ function appendLogEvent(ev, isHit, sourceLabel = null) {
 
   const badge = document.createElement("span");
   badge.className = `log-badge ${isHit ? "hit" : "miss"}`;
-  badge.textContent = isHit ? "Detected" : "Rejected";
+  badge.textContent = isHit ? "detected" : "rejected";
 
   const phraseSpan = document.createElement("span");
   phraseSpan.className = "log-phrase";
@@ -288,9 +293,6 @@ function appendLogEvent(ev, isHit, sourceLabel = null) {
 function handleDetectionsAndMisses(detections, nearMisses, sourceLabel = null) {
   for (const det of detections) {
     totalHits += 1;
-    hitCounter.textContent = String(totalHits);
-    hitCounter.classList.add("nonzero");
-    hitCaption.textContent = totalHits === 1 ? "detection" : "detections";
 
     s2Val.textContent = `${det.s2_logit >= 0 ? "+" : ""}${det.s2_logit.toFixed(2)}`;
     const s2Pct = Math.max(5, Math.min(100, ((det.s2_logit + 2.0) / 14.0) * 100));
@@ -524,10 +526,57 @@ function renderWave(now) {
 
 requestAnimationFrame(renderWave);
 
+// --- Timing readout in Details (for diagnosing slow devices) ---
+const perfMeta = document.getElementById("perfMeta");
+const jitMeta = document.getElementById("jitMeta");
+function jitProbe() {
+  // plain float arithmetic: ~30 ms with a JIT, ~500 ms or more in an interpreter
+  const t = performance.now();
+  let x = 0.5;
+  let y = 1.5;
+  for (let i = 0; i < 20_000_000; i++) {
+    x = x * 0.9999999 + y;
+    y = y * 0.5 + 0.25;
+  }
+  return { ms: performance.now() - t, x };
+}
+let jitMainMs = null;
+setTimeout(() => {
+  jitMainMs = jitProbe().ms;
+  worker.postMessage({ type: "jit_probe" });
+}, 300);
+const SLOW_JS_MS = 200;
+const SLOW_STAGE2_MS = 3000;
+const slowHint = document.getElementById("slowHint");
+function showSlowHint() {
+  slowHint.hidden = false;
+}
+
+function renderPerf(p) {
+  if (p.s2Ms !== null && p.s2Ms > SLOW_STAGE2_MS) showSlowHint();
+  const ms = (v) => (v === null || v === undefined ? "—" : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+  perfMeta.textContent =
+    `stage 1 ${ms(p.s1Ms)} per 80 ms · mel ${ms(p.melMs)} · stage 2 ${ms(p.s2Ms)} (${p.s2Runs} runs)` +
+    ` · lag ${ms(p.queueLagMs)}`;
+}
+
 // --- Worker Messages ---
 worker.onmessage = (e) => {
   const msg = e.data;
   if (!msg) return;
+
+  if (msg.type === "jit_probe") {
+    jitMeta.textContent = `js speed test: page ${Math.round(jitMainMs)} ms · worker ${Math.round(msg.ms)} ms`;
+    // ~30 ms with a JIT, ~500 ms without; anything this slow means interpreted code
+    if (msg.ms > SLOW_JS_MS) showSlowHint();
+    return;
+  }
+
+  if (msg.type === "verdict") {
+    if (typeof msg.epoch === "number" && msg.epoch < activeStreamEpoch) return;
+    handleDetectionsAndMisses(msg.detections || [], msg.nearMisses || []);
+    return;
+  }
 
   if (msg.type === "status") {
     bootProgress = Math.max(bootProgress, msg.progress || 0);
@@ -546,7 +595,7 @@ worker.onmessage = (e) => {
     micBtnLabel.textContent = "Start listening";
     setStatePill("ready", "Ready");
     renderTarget(msg.target);
-    triggerState.textContent = "Drop an audio file anywhere to test";
+    triggerState.textContent = "";
 
     const curPhrase = phraseInput.value.trim();
     if (
@@ -595,6 +644,7 @@ worker.onmessage = (e) => {
   }
 
   if (msg.type === "telemetry") {
+    if (msg.perf) renderPerf(msg.perf);
     if (pendingEnroll || (typeof msg.epoch === "number" && msg.epoch < activeStreamEpoch)) {
       return;
     }
@@ -756,12 +806,6 @@ for (const btn of presetBtns) {
   });
 }
 
-chimeBtn.addEventListener("click", () => {
-  chimeEnabled = !chimeEnabled;
-  chimeBtn.classList.toggle("active", chimeEnabled);
-  chimeBtn.setAttribute("aria-pressed", chimeEnabled ? "true" : "false");
-  chimeBtn.textContent = chimeEnabled ? "On" : "Off";
-});
 
 inspectorToggle.addEventListener("click", () => {
   const expanded = inspectorToggle.getAttribute("aria-expanded") === "true";
@@ -810,7 +854,7 @@ async function startMicrophone() {
     workletNode = new AudioWorkletNode(audioCtx, "hark-mic-processor");
     workletNode.port.onmessage = (ev) => {
       const chunk = ev.data;
-      worker.postMessage({ type: "audio", samples: chunk }, [chunk.buffer]);
+      worker.postMessage({ type: "audio", samples: chunk, sentAt: Date.now() }, [chunk.buffer]);
     };
     source.connect(workletNode);
 
@@ -865,7 +909,7 @@ function stopMicrophone() {
   syncAlignMode();
   if (engineReady) {
     statusBar.classList.remove("hit", "rejected");
-    triggerState.textContent = "Drop an audio file anywhere to test";
+    triggerState.textContent = "";
   }
 }
 

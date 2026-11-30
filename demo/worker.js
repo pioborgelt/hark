@@ -10,6 +10,72 @@ let currentSensitivity = "balanced";
 let latestEnrollReqId = 0;
 let appliedEnrollReqId = 0;
 let streamEpoch = 0;
+let perfS1Ms = null;
+
+// --- Stage 2 runs in s2-worker.js, reached through a MessagePort from the page ---
+let s2Port = null;
+let s2Ready = null;
+let s2NextId = 1;
+const s2Pending = new Map();
+
+function onS2Message(ev) {
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.type === "ready" || msg.type === "setup_error") {
+    s2Ready?.settle(msg);
+    return;
+  }
+  const p = s2Pending.get(msg.id);
+  if (!p) return;
+  s2Pending.delete(msg.id);
+  if (msg.type === "verified") p.resolve({ s2Logit: msg.s2Logit, melMs: msg.melMs, s2Ms: msg.s2Ms });
+  else p.reject(new Error(msg.message || "Stage 2 failed"));
+}
+
+function setupStage2(ortWasm, s2Bytes) {
+  return new Promise((resolve, reject) => {
+    s2Ready = {
+      settle: (msg) => (msg.type === "ready" ? resolve() : reject(new Error(msg.message))),
+    };
+    // copy the wasm (still needed here), hand over the model bytes
+    s2Port.postMessage(
+      { type: "setup", ortWasm: ortWasm.slice().buffer, s2Bytes: s2Bytes.buffer, s2Cfg: config.stage2 },
+      [s2Bytes.buffer]
+    );
+  });
+}
+
+function verifyStage2(win, target) {
+  return new Promise((resolve, reject) => {
+    const id = s2NextId++;
+    s2Pending.set(id, { resolve, reject });
+    s2Port.postMessage(
+      {
+        type: "verify",
+        id,
+        win,
+        allIds: target.allIds,
+        allLens: target.allLens,
+        rows: target.cohortRows,
+        lmax: target.cohortLmax,
+      },
+      [win.buffer]
+    );
+  });
+}
+
+function jitProbe() {
+  // plain float arithmetic: ~30 ms with a JIT, ~500 ms or more in an interpreter
+  const t = performance.now();
+  let x = 0.5;
+  let y = 1.5;
+  for (let i = 0; i < 20_000_000; i++) {
+    x = x * 0.9999999 + y;
+    y = y * 0.5 + 0.25;
+  }
+  return { ms: performance.now() - t, x };
+}
+
 
 // Serialize all ONNX session & stream operations so WASM calls never overlap.
 let opQueue = Promise.resolve();
@@ -70,7 +136,7 @@ async function initialize({ phrase = "Hey Jarvis", language = "en", sensitivity 
   [ort, dsp, { HarkWebStream }] = await Promise.all([
     import("./vendor/ort.wasm.min.mjs"),
     import("./hark-dsp.js?v=5"),
-    import("./hark-stream.js?v=5"),
+    import("./hark-stream.js?v=7"),
   ]);
 
   // Approximate uncompressed total (~43.5 MB across ORT WASM + Hark-v4 INT8 models)
@@ -100,21 +166,25 @@ async function initialize({ phrase = "Hey Jarvis", language = "en", sensitivity 
   ort.env.wasm.numThreads = 1;
 
   const opts = { executionProviders: ["wasm"], graphOptimizationLevel: "all" };
-  const [s1Session, qcSession, s2Session] = await Promise.all([
+  const [s1Session, qcSession] = await Promise.all([
     ort.InferenceSession.create(s1Bytes, opts),
     ort.InferenceSession.create(qcBytes, opts),
-    ort.InferenceSession.create(s2Bytes, opts),
+    setupStage2(ortWasm, s2Bytes),
   ]);
-  sessions = { s1Session, qcSession, s2Session };
+  sessions = { s1Session, qcSession };
 
   currentSensitivity = sensitivity;
   currentTarget = await dsp.enrollPhraseV4(phrase, language, config, ort, qcSession, currentSensitivity);
   stream = new HarkWebStream({
     ort,
     s1Session,
-    s2Session,
     config,
     target: currentTarget,
+    verify: verifyStage2,
+    asyncVerify: true,
+    onVerdict: ({ detections, nearMisses }) => {
+      self.postMessage({ type: "verdict", epoch: streamEpoch, detections, nearMisses });
+    },
   });
 
   self.postMessage({
@@ -127,6 +197,17 @@ async function initialize({ phrase = "Hey Jarvis", language = "en", sensitivity 
 self.onmessage = (ev) => {
   const msg = ev.data;
   if (!msg || !msg.type) return;
+
+  if (msg.type === "s2_port") {
+    s2Port = ev.ports[0];
+    s2Port.onmessage = onS2Message;
+    return;
+  }
+
+  if (msg.type === "jit_probe") {
+    self.postMessage({ type: "jit_probe", ms: jitProbe().ms });
+    return;
+  }
 
   if (msg.type === "init") {
     enqueue(async () => {
@@ -200,9 +281,24 @@ self.onmessage = (ev) => {
         return;
       }
       const samples = msg.samples instanceof Float32Array ? msg.samples : new Float32Array(msg.samples);
+      const runsBefore = stream.perf.s2Runs;
+      const tPush = performance.now();
       const res = await stream.push(samples);
+      const pushMs = performance.now() - tPush;
+      // Stage-1 cost per 80 ms chunk, measured only on chunks without a Stage-2 run
+      if (stream.perf.s2Runs === runsBefore) {
+        perfS1Ms = perfS1Ms === null ? pushMs : perfS1Ms * 0.9 + pushMs * 0.1;
+      }
       self.postMessage({
         type: "telemetry",
+        perf: {
+          s1Ms: perfS1Ms,
+          melMs: stream.perf.melMs,
+          s2Ms: stream.perf.s2Ms,
+          s2Runs: stream.perf.s2Runs,
+          queueLagMs: Date.now() - (msg.sentAt || Date.now()),
+          isolated: self.crossOriginIsolated === true,
+        },
         epoch: streamEpoch,
         rmsDbfs: res.rmsDbfs,
         frontierChars: res.frontierChars,
@@ -226,9 +322,9 @@ self.onmessage = (ev) => {
         const clipStream = new HarkWebStream({
           ort,
           s1Session: sessions.s1Session,
-          s2Session: sessions.s2Session,
           config,
           target: currentTarget,
+          verify: verifyStage2,
         });
         const detections = [];
         const nearMisses = [];
