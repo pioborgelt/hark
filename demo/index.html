@@ -3,11 +3,45 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Hark</title>
+    <title>Hark: Open-Source Wake Word Engine for Home Assistant</title>
     <meta
       name="description"
-      content="Type any wake phrase and test Hark live on your microphone. Private, offline, directly in your browser."
+      content="Type any wake word and test it live in your browser. Hark is a free, local, open-source wake word engine for Home Assistant: no recordings, no training, 8 languages."
     />
+    <link rel="canonical" href="https://pioborgelt.github.io/hark/" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Hark" />
+    <meta property="og:title" content="Hark: Open-Source Wake Word Engine for Home Assistant" />
+    <meta
+      property="og:description"
+      content="Type any wake word and test it live in your browser. Free, local, no recordings, no training."
+    />
+    <meta property="og:url" content="https://pioborgelt.github.io/hark/" />
+    <meta property="og:image" content="https://pioborgelt.github.io/hark/og.png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Hark",
+        "alternateName": "Hark Wake Word",
+        "description": "Free, local, open-source wake word engine for Home Assistant. Type any wake word in 8 languages, no recordings and no training needed.",
+        "url": "https://pioborgelt.github.io/hark/",
+        "image": "https://pioborgelt.github.io/hark/og.png",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, Home Assistant OS, Web browser",
+        "softwareVersion": "0.4.0-alpha",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+        "codeRepository": "https://github.com/pioborgelt/hark",
+        "sameAs": ["https://github.com/pioborgelt/hark"]
+      }
+    </script>
     <meta name="theme-color" content="#090A0E" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -16,7 +50,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500&family=Outfit:wght@300;400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css?v=21" />
+    <link rel="stylesheet" href="./styles.css?v=25" />
   </head>
   <body>
     <canvas id="bgField" class="bg-field" aria-hidden="true"></canvas>
@@ -73,6 +107,7 @@
       </header>
 
       <main class="main">
+        <h1 class="sr-only">Hark: open-source wake word engine for Home Assistant</h1>
         <section class="hero" aria-label="Wake phrase">
           <div class="phrase-field" id="phraseField">
             <div class="phrase-inner">
@@ -234,9 +269,67 @@
       </main>
 
       <footer class="footer">
-        <span>Runs locally in your browser. Nothing is uploaded.</span>
+        <div class="featured" aria-label="As featured in">
+          <span class="featured-label">As featured in</span>
+          <div class="featured-logos">
+            <a
+              class="featured-logo"
+              href="https://www.simon42.com/hark-wake-word-home-assistant/"
+              target="_blank"
+              rel="noopener"
+              aria-label="simon42"
+            >
+              <img
+                src="./press/simon42.png"
+                alt="simon42"
+                width="459"
+                height="133"
+                class="logo-simon42"
+                loading="lazy"
+                decoding="async"
+              />
+            </a>
+            <a
+              class="featured-logo"
+              href="https://www.smarthomeassistent.de/hark-wake-word-home-assistant/"
+              target="_blank"
+              rel="noopener"
+              aria-label="SmartHomeAssistent"
+            >
+              <img
+                src="./press/smarthomeassistent.png"
+                alt="SmartHomeAssistent"
+                width="368"
+                height="196"
+                class="logo-sha"
+                loading="lazy"
+                decoding="async"
+              />
+            </a>
+            <a
+              class="featured-logo"
+              href="https://robotik-journal.at/haushalt-garten/hark-0-4-0-alpha-verbessert-wake-word-erkennung-fuer-lokale-sprachassistenz-ohne-cloud-anbindung/"
+              target="_blank"
+              rel="noopener"
+              aria-label="Robotik-Journal"
+            >
+              <img
+                src="./press/robotik-journal.png"
+                alt="Robotik-Journal"
+                width="230"
+                height="36"
+                class="logo-robotik"
+                loading="lazy"
+                decoding="async"
+              />
+            </a>
+          </div>
+        </div>
 
-        <a href="https://github.com/pioborgelt/hark" target="_blank" rel="noopener">Docs &amp; source →</a>
+        <div class="footer-meta">
+          <span>Runs locally in your browser. Nothing is uploaded.</span>
+          <a href="https://github.com/pioborgelt/hark" target="_blank" rel="noopener">Docs &amp; source →</a>
+        </div>
       </footer>
     </div>
 
