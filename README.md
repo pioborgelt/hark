@@ -105,21 +105,21 @@ Every Hark number here is zero-shot. I typed the phrase in and streamed 10 to 28
 
 The wild part: on OpenVoiceOS's streaming benchmark, zero-shot Hark v0.5 beats Open Home Foundation's own microWakeWord v2 and their two-stage microWakeWord + Parakeet 110M stack on all three phrases, even though those models were specifically trained for each phrase and Hark only saw the text.
 
-![OpenVoiceOS Streaming Benchmark](docs/charts/ovos_ohf_bench.png)
+![OpenVoiceOS Streaming Benchmark](docs/charts/ovos_ohf_bench_v5.png)
 
 ### Picovoice 24-hour benchmark (10 dB noise)
 
 Six words, 24 hours of real noise at 10 dB SNR each, compared at <= 0.1 false alarms per hour. Hark v0.5 hits **94.4%**. Count your days porcupine ;)
 
-![24h Wake-Word Benchmark at 10 dB Noise](docs/charts/wwb_10db_pareto.png)
+![24h Wake-Word Benchmark at 10 dB Noise](docs/charts/wwb_10db_pareto_v5.png)
 
 ### The test I actually built it for: "Okay PAI"
 
 28 hours of real English speech, German podcasts and music as negatives, tested clean, in reverberant rooms and over loud music (fair warning: the positives here are synthetic voices, while the two benchmarks above use real people).
 
 <p align="center">
-  <img src="docs/charts/pai_bench_de_pareto.png" width="49%" alt="German Benchmark" />
-  <img src="docs/charts/pai_bench_en_pareto.png" width="49%" alt="English Benchmark" />
+  <img src="docs/charts/pai_bench_de_pareto_v5.png" width="49%" alt="German Benchmark" />
+  <img src="docs/charts/pai_bench_en_pareto_v5.png" width="49%" alt="English Benchmark" />
 </p>
 
 All the tables, per-word numbers, quiet/whisper stress tests, and the 8-language Common Voice + Reels tests are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

@@ -10,7 +10,7 @@ For v0.5, Hark ships as a 100% open-license (Apache-2.0), Zero-PyTorch Pure-ONNX
 
 Evaluated on OpenVoiceOS/ww-stream-bench: 10 hours of continuous negative English audio and 400 triggers per wake phrase. This compares zero-shot Hark v0.5 (80 ms lookahead, Pure-ONNX INT8) directly against Hark v0.4, Open Home Foundation's pre-trained microWakeWord v2 models, and their two-stage microWakeWord + Parakeet TDT-CTC 110M verifier stack.
 
-![OpenVoiceOS Streaming Benchmark](charts/ovos_ohf_bench.png)
+![OpenVoiceOS Streaming Benchmark](charts/ovos_ohf_bench_v5.png)
 
 ### Okay Nabu (400 triggers vs 10h continuous negatives)
 
@@ -52,7 +52,7 @@ Across all three Home Assistant flagship wake words at <= 0.1 FA/h, zero-shot **
 
 Evaluated across all 6 official benchmark wake words (alexa, computer, jarvis, smart mirror, snowboy, view glass), ~24.8 hours of continuous background speech mixed with 17 DEMAND noise environments at 10 dB SNR per word (~149 hours total), at the official ceiling of <= 0.1 FA/hour (<= 2.4 FA/24h).
 
-![24h Wake-Word Benchmark at 10 dB Noise](charts/wwb_10db_pareto.png)
+![24h Wake-Word Benchmark at 10 dB Noise](charts/wwb_10db_pareto_v5.png)
 
 | Engine | Enrollment / Type | Languages | Hit Rate @ 10 dB (<= 2.4 FA/24h) | Miss Rate @ 10 dB |
 |---|---|---|---:|---:|
@@ -73,7 +73,7 @@ Note: even under the tight ESP32 Wi-Fi wake cap (<= 4,500 Stage-1 proposals per 
 
 ### Per-Keyword Hit Rates at 10 dB SNR (<= 0.1 FA/hour)
 
-![Per-Keyword Hit Rate in 10 dB Noise](charts/wwb_words_10db.png)
+![Per-Keyword Hit Rate in 10 dB Noise](charts/wwb_words_10db_v5.png)
 
 | Keyword | **Hark v0.5 (280 ms)** | **Hark v0.5 (80 ms)** | Hark v0.4 (10 dB) | Hark v0.3 (10 dB) | sherpa-onnx 3.3M | openWakeWord 0.6 | microWakeWord 2.5 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -107,7 +107,7 @@ Evaluated across clean speech, reverberant rooms, 10 dB and 0 dB music interfere
 
 ### PAI-Bench German (1,020 positive trials, 204 per condition)
 
-![PAI-Bench German](charts/pai_bench_de_pareto.png)
+![PAI-Bench German](charts/pai_bench_de_pareto_v5.png)
 
 | Engine | 0 FA in 28.2h | 1 FA | 2 FA | 5 FA | Notes / 0 dB Music |
 |---|---:|---:|---:|---:|---|
@@ -121,7 +121,7 @@ Evaluated across clean speech, reverberant rooms, 10 dB and 0 dB music interfere
 
 ### PAI-Bench English (800 positive trials for v0.4/v0.5 & OHF; 820 for v0.3)
 
-![PAI-Bench English](charts/pai_bench_en_pareto.png)
+![PAI-Bench English](charts/pai_bench_en_pareto_v5.png)
 
 | Engine | 0 FA in 28.2h | 1 FA | 2 FA | 4-5 FA | Notes / 0 dB Music |
 |---|---:|---:|---:|---:|---|
