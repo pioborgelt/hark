@@ -808,8 +808,8 @@ class OnnxV5Stage2Verifier:
 V5_RELEASE_TAG = "v0.5.0-alpha"
 V5_GITHUB_REPO = os.environ.get("HARK_MODEL_REPO", "pioborgelt/hark")
 V5_HF_REPO = os.environ.get("HARK_HF_REPO", "Pioborgelt/hark")
-# Pinned Hugging Face commit for the v0.5 assets (set after the upload; SHA256 pins below guard integrity).
-V5_HF_REVISION = os.environ.get("HARK_HF_REVISION_V5", "main")
+# Pinned Hugging Face commit for the v0.5 assets (SHA256 pins below also guard integrity).
+V5_HF_REVISION = os.environ.get("HARK_HF_REVISION_V5", "adaf1dce6c8bca0382e9da3c68274aacf577788b")
 V5_HF_SUBDIR = "v0.5"
 
 # SHA256 pins of every v0.5 release asset (identical to artifacts/hark-v5-release/manifest.json).
