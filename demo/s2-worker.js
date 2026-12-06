@@ -1,23 +1,21 @@
-// Stage-2 verifier (Whisper-Base audio-text model) in its own worker.
+// Stage-2 verifier (Hark v0.5 Dynamic-INT8 Whisper-Base audio verifier) in its own worker.
 //
-// Stage 2 is by far the heaviest step. Running it here keeps the Stage-1 worker
-// streaming in real time, so the UI and wake-word switching stay responsive even
-// on devices where one verification takes seconds (e.g. no JIT on iOS Lockdown Mode).
-//
-// The Stage-1 worker owns the decision logic; this worker only scores 2 s windows.
-// It receives the ONNX runtime wasm and model bytes over a MessagePort from the
-// Stage-1 worker, so nothing is downloaded twice.
+// Stage 2 is the heaviest step. Running it here keeps the Stage-1 worker streaming
+// in real time so the UI and wake-word switching stay responsive on every device.
+// Text cohort tensors (`q_ctx, q_lat, q_sal, q_pad`) are encoded once at enroll time
+// and cached here, so verification only runs the audio encoder + cross-attention.
 
 let port = null;
 let session = null;
 let front = null;
 let ort = null;
+let cachedText = null;
 let queue = Promise.resolve();
 
 async function setup({ ortWasm, s2Bytes, s2Cfg }) {
   const [ortMod, dsp] = await Promise.all([
     import("./vendor/ort.wasm.min.mjs"),
-    import("./hark-dsp.js?v=5"),
+    import("./hark-dsp.js?v=6"),
   ]);
   ort = ortMod;
   ort.env.wasm.wasmPaths = new URL("./vendor/", self.location.href).href;
@@ -30,19 +28,36 @@ async function setup({ ortWasm, s2Bytes, s2Cfg }) {
   front = new dsp.WhisperLogMel80Frontend(s2Cfg);
 }
 
-async function verify({ id, win, allIds, allLens, rows, lmax }) {
+function setTargetText({ s2Text }) {
+  if (!s2Text) {
+    cachedText = null;
+    return;
+  }
+  const padBool = new Uint8Array(s2Text.q_pad.data);
+  cachedText = {
+    q_ctx: new ort.Tensor("float32", new Float32Array(s2Text.q_ctx.data), s2Text.q_ctx.dims),
+    q_lat: new ort.Tensor("float32", new Float32Array(s2Text.q_lat.data), s2Text.q_lat.dims),
+    q_sal: new ort.Tensor("float32", new Float32Array(s2Text.q_sal.data), s2Text.q_sal.dims),
+    q_pad: new ort.Tensor("bool", padBool, s2Text.q_pad.dims),
+  };
+}
+
+async function verify({ id, win }) {
+  if (!cachedText) {
+    throw new Error("No active Stage-2 target");
+  }
   const tMel = performance.now();
   const mel = front.compute(win);
   const tRun = performance.now();
   const out = await session.run({
     log_mel: new ort.Tensor("float32", mel.data, mel.shape),
-    all_ids: new ort.Tensor("int64", allIds, [rows, lmax]),
-    all_lens: new ort.Tensor("int64", allLens, [rows]),
+    ...cachedText,
   });
+  const outName = session.outputNames[0];
   port.postMessage({
     type: "verified",
     id,
-    s2Logit: out.logit.data[0],
+    s2Logit: out[outName].data[0],
     melMs: tRun - tMel,
     s2Ms: performance.now() - tRun,
   });
@@ -59,6 +74,10 @@ function onPortMessage(ev) {
       } catch (err) {
         port.postMessage({ type: "setup_error", message: err?.message || String(err) });
       }
+    });
+  } else if (msg.type === "set_target") {
+    queue = queue.then(() => {
+      setTargetText(msg);
     });
   } else if (msg.type === "verify") {
     queue = queue.then(() =>

@@ -5,6 +5,7 @@
 
 #include "esphome/components/socket/socket.h"
 #include "esphome/core/application.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
 #include <cinttypes>
@@ -208,6 +209,16 @@ void VoiceAssistant::deallocate_buffers_() {
   // Second microphone channel
   this->audio_source2_.reset();
 
+  // Release any Hark Split-Mode pre-roll buffer once idle
+  if (this->preroll_buf_ != nullptr) {
+    RAMAllocator<uint8_t> preroll_deallocator;
+    preroll_deallocator.deallocate(this->preroll_buf_, this->preroll_cap_);
+    this->preroll_buf_ = nullptr;
+    this->preroll_cap_ = 0;
+    this->preroll_len_ = 0;
+    this->preroll_offset_ = 0;
+  }
+
 #ifdef USE_SPEAKER
   if ((this->speaker_ != nullptr) && (this->speaker_buffer_ != nullptr)) {
     RAMAllocator<uint8_t> speaker_deallocator;
@@ -217,12 +228,105 @@ void VoiceAssistant::deallocate_buffers_() {
 #endif
 }
 
+int16_t *VoiceAssistant::prepare_preroll_buffer(size_t max_samples) {
+  if (max_samples == 0) {
+    this->clear_preroll();
+    return nullptr;
+  }
+  const size_t bytes = max_samples * sizeof(int16_t);
+  if (this->preroll_cap_ < bytes) {
+    RAMAllocator<uint8_t> allocator;
+    if (this->preroll_buf_ != nullptr) {
+      allocator.deallocate(this->preroll_buf_, this->preroll_cap_);
+      this->preroll_buf_ = nullptr;
+      this->preroll_cap_ = 0;
+    }
+    this->preroll_buf_ = allocator.allocate(bytes);
+    if (this->preroll_buf_ == nullptr) {
+      ESP_LOGW(TAG, "Failed to allocate %u bytes for pre-roll PCM", (unsigned) bytes);
+      this->preroll_len_ = 0;
+      this->preroll_offset_ = 0;
+      return nullptr;
+    }
+    this->preroll_cap_ = bytes;
+  }
+  this->preroll_len_ = 0;
+  this->preroll_offset_ = 0;
+  return reinterpret_cast<int16_t *>(this->preroll_buf_);
+}
+
+void VoiceAssistant::commit_preroll_samples(size_t num_samples) {
+  const size_t bytes = num_samples * sizeof(int16_t);
+  if (this->preroll_buf_ == nullptr || bytes > this->preroll_cap_) {
+    this->clear_preroll();
+    return;
+  }
+  this->preroll_len_ = bytes;
+  this->preroll_offset_ = 0;
+  this->preroll_start_ms_ = 0;
+  this->preroll_chunks_ = 0;
+}
+
+void VoiceAssistant::set_preroll_pcm(const int16_t *pcm, size_t num_samples) {
+  if (pcm == nullptr || num_samples == 0) {
+    this->clear_preroll();
+    return;
+  }
+  int16_t *dst = this->prepare_preroll_buffer(num_samples);
+  if (dst == nullptr) return;
+  memcpy(dst, pcm, num_samples * sizeof(int16_t));
+  this->commit_preroll_samples(num_samples);
+}
+
+void VoiceAssistant::clear_preroll() {
+  this->preroll_len_ = 0;
+  this->preroll_offset_ = 0;
+  this->preroll_start_ms_ = 0;
+  this->preroll_chunks_ = 0;
+}
+
 void VoiceAssistant::reset_conversation_id() {
   this->conversation_id_ = "";
   ESP_LOGD(TAG, "reset conversation ID");
 }
 
 void VoiceAssistant::stream_api_audio_() {
+  // Hark Split-Mode: burst queued pre-roll audio in 4 KB chunks ahead of live microphone capture
+  // so 1.6 s (51.2 KB = 13 chunks) flushes in a single pass (< 5 ms) well within MAX_MESSAGE_SIZE (32 KB)
+  // and LWIP TCP_SND_BUF (64 KB)!
+  if (this->preroll_buf_ != nullptr && this->preroll_offset_ < this->preroll_len_) {
+    static constexpr size_t PREROLL_CHUNK_BYTES = 4096;
+    if (this->preroll_start_ms_ == 0) {
+      this->preroll_start_ms_ = millis();
+    }
+    int chunks_sent = 0;
+    while (this->preroll_offset_ < this->preroll_len_ && chunks_sent < 24) {
+      size_t remain = this->preroll_len_ - this->preroll_offset_;
+      size_t chunk = remain < PREROLL_CHUNK_BYTES ? remain : PREROLL_CHUNK_BYTES;
+      api::VoiceAssistantAudio msg;
+      msg.data = this->preroll_buf_ + this->preroll_offset_;
+      msg.data_len = chunk;
+      if (this->audio_source2_ != nullptr) {
+        msg.data2 = msg.data;
+        msg.data2_len = chunk;
+      }
+      if (!this->api_client_->send_message(msg)) {
+        App.wake_loop_threadsafe();
+        return;
+      }
+      this->preroll_offset_ += chunk;
+      ++chunks_sent;
+      ++this->preroll_chunks_;
+    }
+    if (this->preroll_offset_ < this->preroll_len_) {
+      App.wake_loop_threadsafe();
+      return;  // Continue draining pre-roll immediately on the next pass before live audio
+    }
+    ESP_LOGD(TAG, "Pre-roll flushed: %u B in %" PRIu32 " ms (%u chunks)",
+             (unsigned) this->preroll_len_, millis() - this->preroll_start_ms_, (unsigned) this->preroll_chunks_);
+    this->clear_preroll();
+  }
+
   // Both microphone channels are sent together, if configured. Home Assistant feeds one of the
   // channels to its speech-to-text stream and treats an empty payload on that channel as
   // end-of-stream, and the device cannot know which channel it picked, so only send once every
@@ -341,52 +445,27 @@ void VoiceAssistant::loop() {
       if (this->mic_source2_) {
         this->mic_source2_->start();
       }
-      this->set_state_(State::STARTING_MICROPHONE);
+      if (this->mic_source_->is_running() && (!this->mic_source2_ || this->mic_source2_->is_running())) {
+        this->set_state_(this->desired_state_);
+        if (this->state_ == State::START_PIPELINE) {
+          this->send_start_pipeline_();
+        }
+      } else {
+        this->set_state_(State::STARTING_MICROPHONE);
+      }
       break;
     }
     case State::STARTING_MICROPHONE: {
       if (this->mic_source_->is_running() && (!this->mic_source2_ || this->mic_source2_->is_running())) {
         this->set_state_(this->desired_state_);
+        if (this->state_ == State::START_PIPELINE) {
+          this->send_start_pipeline_();
+        }
       }
       break;
     }
     case State::START_PIPELINE: {
-      ESP_LOGD(TAG, "Requesting start");
-      this->run_started_ = false;  // Hark patch
-      uint32_t flags = 0;
-      if (!this->continue_conversation_ && this->use_wake_word_)
-        flags |= api::enums::VOICE_ASSISTANT_REQUEST_USE_WAKE_WORD;
-      if (this->silence_detection_)
-        flags |= api::enums::VOICE_ASSISTANT_REQUEST_USE_VAD;
-      api::VoiceAssistantAudioSettings audio_settings;
-      audio_settings.noise_suppression_level = this->noise_suppression_level_;
-      audio_settings.auto_gain = this->auto_gain_;
-      audio_settings.volume_multiplier = this->volume_multiplier_;
-
-      api::VoiceAssistantRequest msg;
-      msg.start = true;
-      msg.conversation_id = StringRef(this->conversation_id_);
-      msg.flags = flags;
-      msg.audio_settings = std::move(audio_settings);
-      msg.wake_word_phrase = StringRef(this->wake_word_);
-
-      // Reset media player state tracking
-#ifdef USE_MEDIA_PLAYER
-      if (this->media_player_ != nullptr) {
-        this->media_player_response_state_ = MediaPlayerResponseState::IDLE;
-      }
-#endif
-
-      if (this->api_client_ == nullptr || !this->api_client_->send_message(msg)) {
-        ESP_LOGW(TAG, "Could not request start");
-        this->error_trigger_.trigger("not-connected", "Could not request start");
-        this->continuous_ = false;
-        this->set_state_(State::IDLE, State::IDLE);
-        break;
-      }
-      this->set_state_(State::STARTING_PIPELINE);
-      this->set_timeout(RESET_CONVERSATION_TIMEOUT_ID, this->conversation_timeout_,
-                        [this]() { this->reset_conversation_id(); });
+      this->send_start_pipeline_();
       break;
     }
     case State::STARTING_PIPELINE: {
@@ -682,6 +761,8 @@ void VoiceAssistant::start_streaming() {
   // Both microphone channels
   if (this->mic_source_->is_running() && (!this->mic_source2_ || this->mic_source2_->is_running())) {
     this->set_state_(State::STREAMING_MICROPHONE, State::STREAMING_MICROPHONE);
+    // Hark Split-Mode: burst queued pre-roll immediately without waiting for the next 16 ms loop tick
+    this->stream_api_audio_();
   } else {
     this->set_state_(State::START_MICROPHONE, State::STREAMING_MICROPHONE);
   }
@@ -725,6 +806,45 @@ void VoiceAssistant::start_streaming(struct sockaddr_storage *addr, uint16_t por
   }
 }
 
+void VoiceAssistant::send_start_pipeline_() {
+  ESP_LOGD(TAG, "Requesting start");
+  this->run_started_ = false;  // Hark patch
+  uint32_t flags = 0;
+  if (!this->continue_conversation_ && this->use_wake_word_)
+    flags |= api::enums::VOICE_ASSISTANT_REQUEST_USE_WAKE_WORD;
+  if (this->silence_detection_)
+    flags |= api::enums::VOICE_ASSISTANT_REQUEST_USE_VAD;
+  api::VoiceAssistantAudioSettings audio_settings;
+  audio_settings.noise_suppression_level = this->noise_suppression_level_;
+  audio_settings.auto_gain = this->auto_gain_;
+  audio_settings.volume_multiplier = this->volume_multiplier_;
+
+  api::VoiceAssistantRequest msg;
+  msg.start = true;
+  msg.conversation_id = StringRef(this->conversation_id_);
+  msg.flags = flags;
+  msg.audio_settings = std::move(audio_settings);
+  msg.wake_word_phrase = StringRef(this->wake_word_);
+
+  // Reset media player state tracking
+#ifdef USE_MEDIA_PLAYER
+  if (this->media_player_ != nullptr) {
+    this->media_player_response_state_ = MediaPlayerResponseState::IDLE;
+  }
+#endif
+
+  if (this->api_client_ == nullptr || !this->api_client_->send_message(msg)) {
+    ESP_LOGW(TAG, "Could not request start");
+    this->error_trigger_.trigger("not-connected", "Could not request start");
+    this->continuous_ = false;
+    this->set_state_(State::IDLE, State::IDLE);
+    return;
+  }
+  this->set_state_(State::STARTING_PIPELINE);
+  this->set_timeout(RESET_CONVERSATION_TIMEOUT_ID, this->conversation_timeout_,
+                    [this]() { this->reset_conversation_id(); });
+}
+
 void VoiceAssistant::request_start(bool continuous, bool silence_detection) {
   if (this->api_client_ == nullptr) {
     ESP_LOGE(TAG, "No API client connected");
@@ -737,6 +857,23 @@ void VoiceAssistant::request_start(bool continuous, bool silence_detection) {
     this->silence_detection_ = silence_detection;
     this->run_started_ = false;  // Hark patch: a new run begins
 
+    // Zero-tick fast-path when the microphone is already running (e.g. Hark Stage 1 Split-Mode):
+    // allocate ring buffer, attach mic reader, and send VoiceAssistantRequest immediately (saves ~32 ms!).
+    if (this->mic_source_->is_running() && (!this->mic_source2_ || this->mic_source2_->is_running()) &&
+        this->allocate_buffers_()) {
+      if (this->status_has_error()) {
+        this->status_clear_error();
+      }
+      this->clear_buffers_();
+      this->mic_source_->start();
+      if (this->mic_source2_) {
+        this->mic_source2_->start();
+      }
+      this->set_state_(State::START_PIPELINE, State::START_PIPELINE);
+      this->send_start_pipeline_();
+      return;
+    }
+
     this->set_state_(State::START_MICROPHONE, State::START_PIPELINE);
   }
 }
@@ -744,6 +881,7 @@ void VoiceAssistant::request_start(bool continuous, bool silence_detection) {
 void VoiceAssistant::request_stop() {
   this->continuous_ = false;
   this->continue_conversation_ = false;
+  this->clear_preroll();
 
   switch (this->state_) {
     case State::IDLE:
@@ -855,6 +993,7 @@ void VoiceAssistant::on_event(const api::VoiceAssistantEventResponse &msg) {
     case api::enums::VOICE_ASSISTANT_WAKE_WORD_END: {
       ESP_LOGD(TAG, "Wake word detected");
       this->defer([this]() { this->wake_word_detected_trigger_.trigger(); });
+      App.wake_loop_threadsafe();
       break;
     }
     case api::enums::VOICE_ASSISTANT_STT_START:

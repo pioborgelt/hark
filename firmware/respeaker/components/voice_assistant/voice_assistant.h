@@ -172,6 +172,13 @@ class VoiceAssistant final : public Component {
   void request_start(bool continuous, bool silence_detection);
   void request_stop();
 
+  /// Hark Split-Mode: allocate a PSRAM pre-roll buffer, let caller fill it directly (0 B internal heap!),
+  /// and commit the sample count to be streamed ahead of live microphone audio.
+  int16_t *prepare_preroll_buffer(size_t max_samples);
+  void commit_preroll_samples(size_t num_samples);
+  void set_preroll_pcm(const int16_t *pcm, size_t num_samples);
+  void clear_preroll();
+
   void on_event(const api::VoiceAssistantEventResponse &msg);
   void on_audio(const api::VoiceAssistantAudio &msg);
   void on_timer_event(const api::VoiceAssistantTimerEventResponse &msg);
@@ -243,6 +250,7 @@ class VoiceAssistant final : public Component {
   /// Stop a playing or queued response and tell Home Assistant when the TTS stream is still open
   void cancel_response_();
   bool start_udp_socket_();
+  void send_start_pipeline_();
   void signal_stop_();
   void start_playback_timeout_(uint32_t timeout_ms);
 
@@ -313,6 +321,14 @@ class VoiceAssistant final : public Component {
   std::unique_ptr<audio::RingBufferAudioSource> audio_source2_;
   std::weak_ptr<ring_buffer::RingBuffer> ring_buffer_;
   std::weak_ptr<ring_buffer::RingBuffer> ring_buffer2_;
+
+  // Hark Split-Mode pre-roll buffer (PSRAM-backed, drained before live audio_source_)
+  uint8_t *preroll_buf_{nullptr};
+  size_t preroll_cap_{0};
+  size_t preroll_len_{0};
+  size_t preroll_offset_{0};
+  uint32_t preroll_start_ms_{0};
+  uint16_t preroll_chunks_{0};
 
   // When streaming multiple channels, the send loop holds an exposed chunk on one channel until the other
   // channel also has audio so the channels are always sent together (an empty payload looks like

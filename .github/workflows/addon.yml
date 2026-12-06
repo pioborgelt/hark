@@ -51,20 +51,22 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
-      - name: Smoke test (start, describe, speed)
+      - name: Smoke test (start, describe, zero-torch, speed)
         run: |
           mkdir -p data
-          echo '{"phrases":["Hey Jarvis:en"],"sensitivity":"balanced","threads":2,"log_near_misses":true,"save_debug_clips":false}' > data/options.json
+          echo '{"phrases":["Hey Jarvis:en"],"sensitivity":"balanced","esp_profile":"h208","threads":2,"log_near_misses":true,"save_debug_clips":false}' > data/options.json
           docker run -d --name app -v "$PWD/data:/data" "$IMAGE:${{ steps.version.outputs.version }}"
           for i in $(seq 1 90); do docker logs app 2>&1 | grep -q "listening on" && break; sleep 2; done
-          docker logs app 2>&1 | tail -n 5
+          docker logs app 2>&1 | tail -n 10
           docker logs app 2>&1 | grep -q "listening on"
           docker exec -i app python - <<'PY'
-          import asyncio, time
+          import asyncio, sys, time
           import numpy as np
           from wyoming.client import AsyncTcpClient
           from wyoming.info import Describe, Info
           from hark.streaming import HarkEngine
+
+          assert "torch" not in sys.modules, "PyTorch must not be imported in production runtime"
 
           async def describe():
               async with AsyncTcpClient("127.0.0.1", 10400) as c:
@@ -74,6 +76,8 @@ jobs:
           asyncio.run(describe())
 
           engine = HarkEngine(threads=2)
+          assert engine.is_v5
+          assert "torch" not in sys.modules
           stream = engine.create_stream([engine.enroll("Hey Jarvis", language="en")])
           audio = (np.random.default_rng(0).standard_normal(16000 * 60) * 0.05).astype("float32")
           t = time.perf_counter()

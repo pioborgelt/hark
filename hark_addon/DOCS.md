@@ -1,6 +1,6 @@
 # Hark Wake Word
 
-Hark listens for any wake phrase you type in, across 8 languages (German, English, Swedish, French, Spanish, Italian, Dutch, Polish). No recordings, no training, no phoneme dictionary.
+Hark listens for any wake phrase you type in, across 8 languages (German, English, Swedish, French, Spanish, Italian, Dutch, Polish). No recordings, no training, no phoneme dictionary, and as of v0.5 no PyTorch (Pure-ONNX INT8, ~150 MB RAM).
 
 If your Home Assistant is in German: it calls a wake word "Aktivierungswort". I've put the German menu names in brackets where they help.
 
@@ -15,16 +15,16 @@ You also need a device that streams its microphone to Home Assistant (a "satelli
 ## Setup
 
 1. On the Configuration tab, add your wake phrases. Just enter plain text like "Hallo Computer" or "Hey Jarvis". You can still add an optional language tag (:de, :en, :sv, :fr, :es, :it, :nl, :pl) like "Hallo Computer:de" or "Hej Hem:sv", though Hark doesn't need it anymore. Press Enter after each phrase, then Save.
-2. Start the app on the Info tab. The first start takes a moment. Afterwards the Log tab lists each compiled phrase and its slug.
+2. Start the app on the Info tab. The first start downloads the ~40 MB ONNX models and verifies their SHA256 checksums. Afterwards the Log tab lists each compiled phrase and its slug.
 3. Go to Settings > Devices & services (Geräte & Dienste). Under "Discovered" (Entdeckt) you'll see Hark Wake Word. Click Add, then Submit.
 4. Open Settings > Voice assistants (Sprachassistenten) and click your assistant. The wake word setting is hidden in the three-dot menu in the top right of that dialog: "Add streaming wake word" (Streaming-Aktivierungswort hinzufügen). Choose hark as the engine and your phrase as the wake word, then Update.
 5. Check that your satellite actually uses this assistant: Settings > Devices & services, open your satellite and look at its Assistant setting. Satellites don't follow the "preferred" assistant.
 
-Now say the wake word, pause briefly (or wait for the chime) and then say your command. Hark confirms the wake word about 0.3 seconds after you finish it, and anything you say in that moment doesn't reach speech-to-text.
+Now say the wake word, wait for the chime (or pause briefly) and then say your command. Hark confirms the wake word about 0.15–0.25 seconds after you finish it.
 
 ## Which devices work with it?
 
-Hark runs on your Home Assistant machine, not on the microphone device, so the device has to send its audio to Home Assistant. On a Home Assistant Voice PE or other ESPHome device, set the wake word location to "In Home Assistant" instead of "On device". If you use wyoming-satellite on a Raspberry Pi or Linux PC, run it without a local wake word service.
+Hark works with any satellite that streams audio to Home Assistant. On a Home Assistant Voice PE or ReSpeaker Lite with Hark firmware, you can pick either "Hark Split (ESP32 Stage 1)" (runs Stage 1 locally on the ESP32-S3 with zero idle Wi-Fi; this app automatically syncs your wake phrase over Wi-Fi as an `HKWPv5` packet) or "In Home Assistant" (continuous streaming). If you use wyoming-satellite on a Raspberry Pi or Linux PC, run it without a local wake word service.
 
 ## When something doesn't work
 
@@ -50,13 +50,15 @@ More answers in the FAQ: https://github.com/pioborgelt/hark/blob/main/docs/FAQ.m
 
 **Wake phrases.** Plain text ("Hallo Computer") or with an optional language tag (:de, :en, :sv, :fr, :es, :it, :nl, :pl). Three or four syllables work best.
 
-**Sensitivity.** strict gives fewer false triggers, sensitive fewer misses, balanced sits in between.
+**Sensitivity.** `strict` gives fewer false triggers, `sensitive` fewer misses, `balanced` sits in between.
+
+**Stage 1 model profile.** `h208` (543 KB, default, highest accuracy) or `h144` (263 KB, half the CPU load for smaller boards). Keep this matching your ESP32 firmware profile.
 
 **CPU threads.** How many threads Hark uses for detection.
 
-**Log near misses.** Logs phrases that were almost recognized, with their scores. Handy for tuning.
+**Log near misses.** Logs close candidates that Stage 2 rejected, with their scores. Handy for tuning.
 
-**Save debug clips.** Keeps the last 30 detected or rejected three-second clips in /data/debug_clips. This records real audio from your room, so leave it off unless you're debugging.
+**Save debug clips.** Keeps the last 30 detected or rejected three-second clips in `/data/debug_clips`. This records real audio from your room, so leave it off unless you're debugging.
 
 ## Network
 

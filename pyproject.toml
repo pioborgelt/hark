@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hark-ww"
-version = "0.4.0a0"
+version = "0.5.0a0"
 description = "Zero-shot phoneme-free multilingual (8 languages) two-stage wake-word engine"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
-    "torch>=2.5,<3",
     "numpy>=2,<3",
+    "onnxruntime>=1.20,<2",
     "scipy>=1.14,<2",
     "soundfile>=0.12,<1",
 ]
@@ -23,8 +23,8 @@ wyoming-hark = "hark.wyoming_server:main"
 [project.optional-dependencies]
 wyoming = ["wyoming>=1.5,<2"]
 microphone = ["sounddevice>=0.5,<0.6"]
-legacy = ["piper-tts==1.3.0"]
-research = ["pyarrow>=19,<24", "pytest>=8,<10", "matplotlib>=3.9,<4", "numba>=0.61,<0.66"]
+legacy = ["torch>=2.5,<3", "piper-tts==1.3.0"]
+research = ["torch>=2.5,<3", "onnx>=1.17,<2", "pyarrow>=19,<24", "pytest>=8,<10", "matplotlib>=3.9,<4", "numba>=0.61,<0.66"]
 
 [tool.setuptools.packages.find]
 include = ["hark*"]

@@ -2,29 +2,33 @@ Hark
 Copyright (c) 2026 Pio Borgelt
 
 The Hark source code is released under the MIT License (see LICENSE).
-The released model weights are licensed separately under CC BY-NC 4.0
-(https://huggingface.co/Pioborgelt/hark).
+The Hark v0.5 model weights (https://huggingface.co/Pioborgelt/hark) are released under the
+Apache-2.0 License, trained exclusively on permissive open datasets and open-license TTS voices
+(zero non-commercial data, zero Gemini TTS).
 
-Training data
--------------
+Training data (Hark v0.5)
+-------------------------
 
-The released weights were trained on the following datasets. The datasets themselves are not
-part of this repository.
+The released v0.5 weights were trained on the following datasets and open-license voices.
+The datasets themselves are not part of this repository.
 
-- Multilingual LibriSpeech (MLS), CC BY 4.0.
-  V. Pratap, Q. Xu, A. Sriram, G. Synnaeve, R. Collobert. "MLS: A Large-Scale Multilingual
-  Dataset for Speech Research." Interspeech 2020. https://www.openslr.org/94/
-- LibriSpeech, CC BY 4.0.
-  V. Panayotov, G. Chen, D. Povey, S. Khudanpur. "Librispeech: an ASR corpus based on public
-  domain audio books." ICASSP 2015. https://www.openslr.org/12/
-- MUSAN, CC BY 4.0.
-  D. Snyder, G. Chen, D. Povey. "MUSAN: A Music, Speech, and Noise Corpus." arXiv:1510.08484,
-  2015. https://www.openslr.org/17/
+- Mozilla Common Voice 22, CC0 1.0. https://commonvoice.mozilla.org/
 - VoxPopuli, CC0 1.0.
   C. Wang et al. "VoxPopuli: A Large-Scale Multilingual Speech Corpus for Representation
   Learning, Semi-Supervised Learning and Interpretation." ACL 2021.
-- Mozilla Common Voice, CC0 1.0. https://commonvoice.mozilla.org/
-- Synthetic speech generated with Google Gemini TTS.
+- NST Swedish Speech Database (KBLab), CC0 1.0.
+- LibriSpeech, CC BY 4.0.
+  V. Panayotov, G. Chen, D. Povey, S. Khudanpur. "Librispeech: an ASR corpus based on public
+  domain audio books." ICASSP 2015. https://www.openslr.org/12/
+- Multilingual LibriSpeech (MLS), CC BY 4.0.
+  V. Pratap, Q. Xu, A. Sriram, G. Synnaeve, R. Collobert. "MLS: A Large-Scale Multilingual
+  Dataset for Speech Research." Interspeech 2020. https://www.openslr.org/94/
+- MUSAN, CC BY 4.0.
+  D. Snyder, G. Chen, D. Povey. "MUSAN: A Music, Speech, and Noise Corpus." arXiv:1510.08484,
+  2015. https://www.openslr.org/17/
+- Synthetic short-phrase augmentation generated with audited permissive TTS models:
+  Kokoro-82M v1.0 (Apache-2.0) and open-license Piper checkpoints trained on CC0 / CC BY 4.0
+  corpora (LibriTTS, MLS, NST, RDH, HiFi-TTS).
 
 No changes were made to the licensed datasets other than resampling, cutting and mixing them
 for training.
@@ -32,9 +36,7 @@ for training.
 Third-party software
 --------------------
 
-At runtime Hark uses eSpeak NG (GPL-3.0-or-later) for phonemization, through the piper-tts
-package (GPL-3.0-or-later). Both are installed as separate packages and are included in the Docker image
-and the Home Assistant app image. Their source code is available at
-https://github.com/espeak-ng/espeak-ng and https://github.com/OHF-Voice/piper1-gpl.
+Hark v0.5 runs purely on NumPy and ONNX Runtime (MIT) with no PyTorch and no eSpeak NG / GPL
+phonemizer required at runtime. Stage 2 initializes from OpenAI Whisper-base (MIT).
 
 The Hark logo uses the Outfit typeface (SIL Open Font License 1.1), see docs/brand/README.md.

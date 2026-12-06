@@ -1,13 +1,13 @@
 """Unified two-stage streaming wake-word engine.
 
-Defaults to **Hark-v4 (100% phoneme-free, 8 languages: DE, EN, SV, FR, ES, IT, NL, PL)**:
-- Stage 1: Universal ~543 KB INT8-folded `HarkEspV4Encoder` running via pure-NumPy streaming
-  (`NumpyEspV4Stream` + `EspV4Decoder`, ~1.5 ms / 100 ms block on CPU, 0.0 score diff).
-- Stage 2: MIT `openai/whisper-base` 2.0 s audio-text verifier (`HarkV4WhisperVerifier`)
-  with memoized `CharTextEncoder` and per-candidate multi-threading.
+Defaults to **Hark v0.5 (Zero-PyTorch Pure-ONNX INT8 + Pure-NumPy, 8 languages)**:
+- Stage 1: Universal ~543 KB INT8-folded `HarkEspV5Encoder` running via pure-NumPy streaming
+  (`NumpyEspV5Stream` + `EspV5Decoder`, ~1.5 ms / 100 ms block on CPU, zero PyTorch).
+- Stage 2: Whisper-base 2.0 s audio-text verifier (`hark_v5_stage2_audio_int8.onnx`, ~25.8 MB INT8)
+  with memoized `hark_v5_stage2_text.onnx` and local-RMS AGC.
 
-Also retains full backward compatibility when explicitly pointed at legacy v0.3 phoneme-CTC
-checkpoints (lazy-importing legacy phonemizer dependencies only when needed).
+Also retains backward compatibility when explicitly pointed at legacy v0.4/v0.3 `.pt` checkpoints
+(lazy-importing `torch` only when legacy checkpoints are requested).
 """
 from __future__ import annotations
 
@@ -23,23 +23,18 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 import numpy as np
-import torch
 
-from .audio import RATE
-from .esp_v4_model import (
-    ESP_V4_KIND,
-    CausalLogMelNorm48,
-    load_esp_v4_checkpoint,
+from .phrases import (
+    LEGACY_LANGUAGES,
+    SUPPORTED_LANGUAGES,
+    _validate_phrase_text,
+    parse_phrase_list,
+    parse_phrase_spec,
+    slugify_phrase,
+    split_phrase_specs,
 )
-from .v4_runtime import (
-    V4_POST_FRAMES,
-    V4_SENSITIVITY_PRESETS,
-    HarkV4Stream,
-    cache_text_encoder,
-    compile_v4_phrase,
-    resolve_v4_sensitivity,
-)
-from .v4_whisper_verifier import V4_VERIFIER_KIND, load_v4_checkpoint, normalize_phrase_v4
+
+RATE = 16000
 
 LOGGER = logging.getLogger("hark")
 
@@ -200,8 +195,15 @@ def resolve_sensitivity(
     threshold_override: float | None = None,
     *,
     v4: bool = True,
+    v5: bool = False,
 ) -> dict[str, float]:
+    if v5:
+        from .v5_runtime import resolve_v5_sensitivity
+
+        return resolve_v5_sensitivity(sensitivity, threshold_override=threshold_override)
     if v4:
+        from .v4_runtime import resolve_v4_sensitivity
+
         return resolve_v4_sensitivity(sensitivity, threshold_override=threshold_override)
     if isinstance(sensitivity, str) and sensitivity in SENSITIVITY_PRESETS:
         cfg = dict(SENSITIVITY_PRESETS[sensitivity])
@@ -263,6 +265,8 @@ def _finish_download(tmp: Path, dest: Path, expected_sha256: str | None) -> Path
 
 def assert_weights_only(path: str | Path) -> None:
     """Refuse checkpoints that need arbitrary pickled objects (code execution on load)."""
+    import torch
+
     try:
         torch.load(path, map_location="cpu", weights_only=True)
     except Exception as exc:
@@ -345,49 +349,53 @@ def _download_github_asset(
     return _finish_download(tmp, dest, expected_sha256)
 
 
+def resolve_checkpoint(
+    key: str,
+    explicit_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+) -> Path:
+    """Locate a single checkpoint (`stage1` or `stage2`) locally or download from Releases."""
+    env_var = "HARK_STAGE1_MODEL" if key == "stage1" else "HARK_STAGE2_MODEL"
+    explicit = explicit_path or os.environ.get(env_var)
+    if explicit:
+        p = Path(explicit)
+        if not p.is_file():
+            raise FileNotFoundError(f"Configured {key} checkpoint not found: {p}")
+        return p
+
+    cache_root = Path(
+        cache_dir
+        or os.environ.get("HARK_CACHE_DIR")
+        or (Path.home() / ".cache" / "hark" / RELEASE_TAG)
+    )
+    spec = MODEL_SPECS[key]
+    found = next((Path(cand) for cand in spec["local_fallbacks"] if Path(cand).is_file()), None)
+    if found is not None:
+        _check_release_file(key, found)
+        return found
+    cached = cache_root / spec["filename"]
+    if cached.is_file():
+        try:
+            _check_release_file(key, cached)
+            return cached
+        except ChecksumError as exc:
+            LOGGER.warning("%s; downloading again", exc)
+            cached.unlink(missing_ok=True)
+    return _download_release_asset(
+        DEFAULT_REPO, RELEASE_TAG, spec["filename"], cached, spec.get("sha256")
+    )
+
+
 def resolve_checkpoints(
     stage1_path: str | Path | None = None,
     stage2_path: str | Path | None = None,
     cache_dir: str | Path | None = None,
 ) -> tuple[Path, Path]:
     """Locate Stage-1 and Stage-2 checkpoints locally or download from Releases."""
-    s1_arg = stage1_path or os.environ.get("HARK_STAGE1_MODEL")
-    s2_arg = stage2_path or os.environ.get("HARK_STAGE2_MODEL")
-    cache_root = Path(
-        cache_dir
-        or os.environ.get("HARK_CACHE_DIR")
-        or (Path.home() / ".cache" / "hark" / RELEASE_TAG)
+    return (
+        resolve_checkpoint("stage1", stage1_path, cache_dir=cache_dir),
+        resolve_checkpoint("stage2", stage2_path, cache_dir=cache_dir),
     )
-
-    resolved: list[Path] = []
-    for key, explicit in (("stage1", s1_arg), ("stage2", s2_arg)):
-        if explicit:
-            p = Path(explicit)
-            if not p.is_file():
-                raise FileNotFoundError(f"Configured {key} checkpoint not found: {p}")
-            resolved.append(p)
-            continue
-        spec = MODEL_SPECS[key]
-        found = next((Path(cand) for cand in spec["local_fallbacks"] if Path(cand).is_file()), None)
-        if found is not None:
-            _check_release_file(key, found)
-            resolved.append(found)
-            continue
-        cached = cache_root / spec["filename"]
-        if cached.is_file():
-            try:
-                _check_release_file(key, cached)
-                resolved.append(cached)
-                continue
-            except ChecksumError as exc:
-                LOGGER.warning("%s; downloading again", exc)
-                cached.unlink(missing_ok=True)
-        resolved.append(
-            _download_release_asset(
-                DEFAULT_REPO, RELEASE_TAG, spec["filename"], cached, spec.get("sha256")
-            )
-        )
-    return resolved[0], resolved[1]
 
 
 @dataclass(frozen=True)
@@ -418,7 +426,11 @@ class PendingCandidate:
 
 
 class HarkEngine:
-    """Shared read-only Stage-1 + Stage-2 model holder; spawns lightweight streaming sessions."""
+    """Shared read-only Stage-1 + Stage-2 model holder; spawns lightweight streaming sessions.
+
+    Defaults to Zero-PyTorch Hark v0.5 (`HarkV5Engine`) when no legacy `.pt` checkpoint paths are
+    configured. Pass `stage1_checkpoint` / `stage2_checkpoint` to load legacy v0.4 or v0.3 weights.
+    """
 
     def __init__(
         self,
@@ -427,7 +439,43 @@ class HarkEngine:
         device: str = "cpu",
         threads: int | None = None,
         cache_dir: str | Path | None = None,
+        v5_release: str | Path | None = None,
+        esp_profile: str = "h208",
     ):
+        legacy_requested = bool(
+            stage1_checkpoint
+            or stage2_checkpoint
+            or os.environ.get("HARK_STAGE1_MODEL")
+            or os.environ.get("HARK_STAGE2_MODEL")
+        )
+        if v5_release is not None or not legacy_requested:
+            from .v5_runtime import HarkV5Engine, resolve_v5_release_dir
+
+            default_v_threads = int(os.environ.get("HARK_VERIFIER_THREADS", "2"))
+            self.verifier_threads = max(1, int(threads) if threads is not None and threads > 0 else default_v_threads)
+            v5_dir = resolve_v5_release_dir(
+                v5_release,
+                cache_dir=cache_dir,
+                esp_profile=esp_profile,
+                log=LOGGER.info,
+            )
+            self._v5 = HarkV5Engine(v5_dir, esp_profile=esp_profile, verifier_threads=self.verifier_threads)
+            self.is_v5 = True
+            self.is_v4 = False
+            self.device = device
+            self.release_dir = v5_dir
+            self.stage1_path = v5_dir / f"hark_esp_v5_{self._v5.esp_profile}_int8.bin"
+            self.stage2_path = v5_dir / "hark_v5_stage2_audio_int8.onnx"
+            self.bins = int(self._v5.esp_bin["bins"])
+            return
+
+        import torch
+        from .esp_v4_model import ESP_V4_KIND, CausalLogMelNorm48, load_esp_v4_checkpoint
+        from .v4_runtime import cache_text_encoder
+        from .v4_whisper_verifier import V4_VERIFIER_KIND, load_v4_checkpoint
+
+        self._v5 = None
+        self.is_v5 = False
         s1_path, s2_path = resolve_checkpoints(stage1_checkpoint, stage2_checkpoint, cache_dir=cache_dir)
         for path in (s1_path, s2_path):
             assert_weights_only(path)
@@ -489,18 +537,21 @@ class HarkEngine:
             self.s2_text_ver = self.s2_ck.get("text_version", "espeak-case-v2")
             self._warm_feats, self._warm_state = self._build_warm_state()
 
-    @torch.no_grad()
     def _build_warm_state(self) -> tuple[np.ndarray, object]:
+        import torch
         from .audio import FeatureStream
 
-        rng = np.random.RandomState(0)
-        lead_in = (rng.randn(int(RATE * 0.48)) * 1e-4).astype(np.float32)
-        fs = FeatureStream(self.bins)
-        feats = fs.push(lead_in)
-        _, state = self.stage1(feats[None].to(self.device), None)
-        return feats.detach().cpu().numpy().astype(np.float32), state
+        with torch.no_grad():
+            rng = np.random.RandomState(0)
+            lead_in = (rng.randn(int(RATE * 0.48)) * 1e-4).astype(np.float32)
+            fs = FeatureStream(self.bins)
+            feats = fs.push(lead_in)
+            _, state = self.stage1(feats[None].to(self.device), None)
+            return feats.detach().cpu().numpy().astype(np.float32), state
 
     def clone_warm_state(self):
+        import torch
+
         st = self._warm_state
         if st is None:
             return None
@@ -520,6 +571,8 @@ class HarkEngine:
 
     @staticmethod
     def _clone_nested(obj):
+        import torch
+
         if isinstance(obj, torch.Tensor):
             return obj.clone()
         if isinstance(obj, dict):
@@ -536,8 +589,23 @@ class HarkEngine:
         sensitivity: str | float = "balanced",
         threshold_override: float | None = None,
         multi_pronunciation: bool = True,
-    ) -> EnrolledPhrase:
+    ):
+        if self.is_v5:
+            if language not in SUPPORTED_LANGUAGES:
+                raise ValueError(
+                    f"Unsupported language '{language}' (expected one of {SUPPORTED_LANGUAGES})"
+                )
+            return self._v5.enroll(
+                phrase,
+                name=name,
+                language=language,
+                sensitivity=sensitivity,
+                threshold_override=threshold_override,
+            )
         if self.is_v4:
+            from .v4_runtime import compile_v4_phrase, resolve_v4_sensitivity
+            from .v4_whisper_verifier import normalize_phrase_v4
+
             if language not in SUPPORTED_LANGUAGES:
                 raise ValueError(
                     f"Unsupported language '{language}' (expected one of {SUPPORTED_LANGUAGES})"
@@ -631,12 +699,20 @@ class HarkEngine:
 
     def create_stream(
         self,
-        targets: Sequence[EnrolledPhrase],
+        targets,
         cooldown_seconds: float = 1.2,
         lookahead_frames: int = 16,
         on_near_miss: Callable[[dict], None] | None = None,
-    ) -> "HarkStream | HarkV4Stream":
+    ):
+        if self.is_v5:
+            return self._v5.create_stream(
+                targets=targets,
+                cooldown_seconds=cooldown_seconds,
+                on_near_miss=on_near_miss,
+            )
         if self.is_v4:
+            from .v4_runtime import V4_POST_FRAMES, HarkV4Stream
+
             return HarkV4Stream(
                 engine=self,
                 targets=targets,
@@ -708,124 +784,128 @@ class HarkStream:
         samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
         return self.push(samples)
 
-    @torch.no_grad()
     def push(self, samples: np.ndarray) -> list[dict]:
-        x = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if x.size == 0:
-            return []
-        rms = float(np.sqrt(np.mean(np.square(x)) + 1e-12))
-        rms_dbfs = round(20.0 * math.log10(max(rms, 1e-6)), 1)
+        import torch
 
-        self.audio_ring = np.concatenate([self.audio_ring, x])
-        if self.audio_ring.size > self.max_audio_samples:
-            self.audio_ring = self.audio_ring[-self.max_audio_samples :]
+        with torch.no_grad():
+            x = np.asarray(samples, dtype=np.float32).reshape(-1)
+            if x.size == 0:
+                return []
+            rms = float(np.sqrt(np.mean(np.square(x)) + 1e-12))
+            rms_dbfs = round(20.0 * math.log10(max(rms, 1e-6)), 1)
 
-        feats = self.frontend.push(x)
-        if len(feats) == 0:
-            return []
+            self.audio_ring = np.concatenate([self.audio_ring, x])
+            if self.audio_ring.size > self.max_audio_samples:
+                self.audio_ring = self.audio_ring[-self.max_audio_samples :]
 
-        feats_np = feats.detach().cpu().numpy().astype(np.float32)
-        self.feat_ring = np.concatenate([self.feat_ring, feats_np], axis=0)
-        if self.feat_ring.shape[0] > self.max_ring_frames:
-            drop = self.feat_ring.shape[0] - self.max_ring_frames
-            self.feat_ring = self.feat_ring[drop:]
-            self.ring_start_frame += drop
+            feats = self.frontend.push(x)
+            if len(feats) == 0:
+                return []
 
-        lp_t, self.state = self.engine.stage1(feats[None].to(self.engine.device), self.state)
-        raw_lp = lp_t[0].detach().cpu().numpy().astype(np.float32)
+            feats_np = feats.detach().cpu().numpy().astype(np.float32)
+            self.feat_ring = np.concatenate([self.feat_ring, feats_np], axis=0)
+            if self.feat_ring.shape[0] > self.max_ring_frames:
+                drop = self.feat_ring.shape[0] - self.max_ring_frames
+                self.feat_ring = self.feat_ring[drop:]
+                self.ring_start_frame += drop
 
-        calibrated_cache: dict[tuple[float, float], np.ndarray] = {}
-        for target in self.targets:
-            cal_key = (target.temperature, target.offset)
-            cal_lp = calibrated_cache.get(cal_key)
-            if cal_lp is None:
-                cal_lp = calibrate_posteriors(raw_lp, target.temperature, target.offset)
-                calibrated_cache[cal_key] = cal_lp
+            lp_t, self.state = self.engine.stage1(feats[None].to(self.engine.device), self.state)
+            raw_lp = lp_t[0].detach().cpu().numpy().astype(np.float32)
 
-            t_matchers = self.matchers[target.name]
-            for local_i in range(len(cal_lp)):
-                frame_idx = self.global_frame + local_i
-                frame_lp = cal_lp[local_i]
-                for m in t_matchers:
-                    ev = m.push(frame_lp)
-                    if ev is not None:
-                        start_frame = int(round(ev["start"] / 0.02))
-                        s1_score = float(ev["score"])
-                        prev = self.pending.get(target.name)
-                        if prev is None or s1_score > prev.s1_score:
-                            self.pending[target.name] = PendingCandidate(
-                                target=target,
-                                end_frame=frame_idx,
-                                start_frame=start_frame,
-                                s1_score=s1_score,
-                                rms_dbfs=rms_dbfs,
-                            )
+            calibrated_cache: dict[tuple[float, float], np.ndarray] = {}
+            for target in self.targets:
+                cal_key = (target.temperature, target.offset)
+                cal_lp = calibrated_cache.get(cal_key)
+                if cal_lp is None:
+                    cal_lp = calibrate_posteriors(raw_lp, target.temperature, target.offset)
+                    calibrated_cache[cal_key] = cal_lp
 
-        self.global_frame += len(raw_lp)
-        return self._evaluate_ready(force=False)
+                t_matchers = self.matchers[target.name]
+                for local_i in range(len(cal_lp)):
+                    frame_idx = self.global_frame + local_i
+                    frame_lp = cal_lp[local_i]
+                    for m in t_matchers:
+                        ev = m.push(frame_lp)
+                        if ev is not None:
+                            start_frame = int(round(ev["start"] / 0.02))
+                            s1_score = float(ev["score"])
+                            prev = self.pending.get(target.name)
+                            if prev is None or s1_score > prev.s1_score:
+                                self.pending[target.name] = PendingCandidate(
+                                    target=target,
+                                    end_frame=frame_idx,
+                                    start_frame=start_frame,
+                                    s1_score=s1_score,
+                                    rms_dbfs=rms_dbfs,
+                                )
+
+            self.global_frame += len(raw_lp)
+            return self._evaluate_ready(force=False)
 
     def flush(self) -> list[dict]:
         return self._evaluate_ready(force=True)
 
-    @torch.no_grad()
     def _evaluate_ready(self, force: bool = False) -> list[dict]:
-        if not self.pending:
-            return []
-        ready_names = [
-            name
-            for name, cand in self.pending.items()
-            if force or self.global_frame >= cand.end_frame + self.lookahead_frames
-        ]
-        if not ready_names:
-            return []
+        import torch
 
-        from .verifier import score_trigger_queries
+        with torch.no_grad():
+            if not self.pending:
+                return []
+            ready_names = [
+                name
+                for name, cand in self.pending.items()
+                if force or self.global_frame >= cand.end_frame + self.lookahead_frames
+            ]
+            if not ready_names:
+                return []
 
-        queries = []
-        cand_list = []
-        for name in ready_names:
-            cand = self.pending.pop(name)
-            if cand.end_frame - self.last_emitted_frame[name] <= self.cooldown_frames:
-                continue
-            local_end = cand.end_frame - self.ring_start_frame
-            local_start = cand.start_frame - self.ring_start_frame
-            if local_end < 2 or self.feat_ring.shape[0] < 6:
-                continue
-            q = (local_end, max(0, local_start), cand.target.stage2_token_sets)
-            queries.append(q)
-            cand_list.append((cand, q))
+            from .verifier import score_trigger_queries
 
-        if not queries:
-            return []
+            queries = []
+            cand_list = []
+            for name in ready_names:
+                cand = self.pending.pop(name)
+                if cand.end_frame - self.last_emitted_frame[name] <= self.cooldown_frames:
+                    continue
+                local_end = cand.end_frame - self.ring_start_frame
+                local_start = cand.start_frame - self.ring_start_frame
+                if local_end < 2 or self.feat_ring.shape[0] < 6:
+                    continue
+                q = (local_end, max(0, local_start), cand.target.stage2_token_sets)
+                queries.append(q)
+                cand_list.append((cand, q))
 
-        scores = score_trigger_queries(
-            self.engine.verifier,
-            self.feat_ring,
-            queries,
-            is_features=True,
-            device=self.engine.device,
-        )
+            if not queries:
+                return []
 
-        detections: list[dict] = []
-        for cand, q in cand_list:
-            s2_logit = float(scores.get(q, -20.0))
-            vw = cand.target.v_weight
-            combined = (1.0 - vw) * cand.s1_score + vw * s2_logit
-            info = {
-                "name": cand.target.name,
-                "phrase": cand.target.phrase,
-                "language": cand.target.language,
-                "time": round(0.025 + cand.end_frame * 0.02, 3),
-                "start": round(cand.start_frame * 0.02, 3),
-                "s1_score": round(cand.s1_score, 3),
-                "s2_logit": round(s2_logit, 3),
-                "combined_score": round(combined, 3),
-                "threshold": cand.target.combined_threshold,
-                "rms_dbfs": cand.rms_dbfs,
-            }
-            if combined >= cand.target.combined_threshold:
-                self.last_emitted_frame[cand.target.name] = cand.end_frame
-                detections.append(info)
-            elif self.on_near_miss is not None:
-                self.on_near_miss(info)
-        return detections
+            scores = score_trigger_queries(
+                self.engine.verifier,
+                self.feat_ring,
+                queries,
+                is_features=True,
+                device=self.engine.device,
+            )
+
+            detections: list[dict] = []
+            for cand, q in cand_list:
+                s2_logit = float(scores.get(q, -20.0))
+                vw = cand.target.v_weight
+                combined = (1.0 - vw) * cand.s1_score + vw * s2_logit
+                info = {
+                    "name": cand.target.name,
+                    "phrase": cand.target.phrase,
+                    "language": cand.target.language,
+                    "time": round(0.025 + cand.end_frame * 0.02, 3),
+                    "start": round(cand.start_frame * 0.02, 3),
+                    "s1_score": round(cand.s1_score, 3),
+                    "s2_logit": round(s2_logit, 3),
+                    "combined_score": round(combined, 3),
+                    "threshold": cand.target.combined_threshold,
+                    "rms_dbfs": cand.rms_dbfs,
+                }
+                if combined >= cand.target.combined_threshold:
+                    self.last_emitted_frame[cand.target.name] = cand.end_frame
+                    detections.append(info)
+                elif self.on_near_miss is not None:
+                    self.on_near_miss(info)
+            return detections

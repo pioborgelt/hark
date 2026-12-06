@@ -23,5 +23,10 @@ configuration:
     description: >-
       Speichert die letzten 30 erkannten oder knapp verpassten 3-Sekunden-Clips unter
       /data/debug_clips. Das zeichnet echten Raumton auf; nur zur Fehlersuche einschalten.
+  esp_profile:
+    name: ESP32-Modellgröße
+    description: >-
+      Stage-1-Modell, das an ESP32-Satelliten mit Hark-Firmware gesendet wird. Muss zur Firmware
+      passen; die Hark-Firmware nutzt h208. Ohne ESP32-Satelliten ohne Bedeutung.
 network:
   10400/tcp: Wyoming-Protokoll (nur für Satelliten oder Clients außerhalb von Home Assistant)

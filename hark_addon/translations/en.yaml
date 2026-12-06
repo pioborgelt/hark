@@ -22,5 +22,10 @@ configuration:
     description: >-
       Saves the last 30 detected or almost detected 3-second clips to /data/debug_clips. This
       records real room audio; only enable it while debugging.
+  esp_profile:
+    name: ESP32 model size
+    description: >-
+      Stage 1 model sent to ESP32 satellites running Hark firmware. Must match the firmware; the
+      Hark firmware uses h208. Has no effect without ESP32 satellites.
 network:
   10400/tcp: Wyoming Protocol (only needed for satellites or clients outside Home Assistant)

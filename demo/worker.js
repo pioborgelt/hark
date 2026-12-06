@@ -3,7 +3,7 @@ let dsp = null;
 let HarkWebStream = null;
 
 let config = null;
-let sessions = null;
+let assets = null;
 let stream = null;
 let currentTarget = null;
 let currentSensitivity = "balanced";
@@ -37,7 +37,6 @@ function setupStage2(ortWasm, s2Bytes) {
     s2Ready = {
       settle: (msg) => (msg.type === "ready" ? resolve() : reject(new Error(msg.message))),
     };
-    // copy the wasm (still needed here), hand over the model bytes
     s2Port.postMessage(
       { type: "setup", ortWasm: ortWasm.slice().buffer, s2Bytes: s2Bytes.buffer, s2Cfg: config.stage2 },
       [s2Bytes.buffer]
@@ -45,27 +44,19 @@ function setupStage2(ortWasm, s2Bytes) {
   });
 }
 
-function verifyStage2(win, target) {
+function syncStage2Target(target) {
+  s2Port.postMessage({ type: "set_target", s2Text: target ? target.s2Text : null });
+}
+
+function verifyStage2(win) {
   return new Promise((resolve, reject) => {
     const id = s2NextId++;
     s2Pending.set(id, { resolve, reject });
-    s2Port.postMessage(
-      {
-        type: "verify",
-        id,
-        win,
-        allIds: target.allIds,
-        allLens: target.allLens,
-        rows: target.cohortRows,
-        lmax: target.cohortLmax,
-      },
-      [win.buffer]
-    );
+    s2Port.postMessage({ type: "verify", id, win }, [win.buffer]);
   });
 }
 
 function jitProbe() {
-  // plain float arithmetic: ~30 ms with a JIT, ~500 ms or more in an interpreter
   const t = performance.now();
   let x = 0.5;
   let y = 1.5;
@@ -75,7 +66,6 @@ function jitProbe() {
   }
   return { ms: performance.now() - t, x };
 }
-
 
 // Serialize all ONNX session & stream operations so WASM calls never overlap.
 let opQueue = Promise.resolve();
@@ -135,12 +125,12 @@ async function initialize({ phrase = "Hey Jarvis", language = "en", sensitivity 
 
   [ort, dsp, { HarkWebStream }] = await Promise.all([
     import("./vendor/ort.wasm.min.mjs"),
-    import("./hark-dsp.js?v=5"),
-    import("./hark-stream.js?v=7"),
+    import("./hark-dsp.js?v=6"),
+    import("./hark-stream.js?v=8"),
   ]);
 
-  // Approximate uncompressed total (~43.5 MB across ORT WASM + Hark-v4 INT8 models)
-  const expectedTotal = 43_500_000;
+  // Approximate uncompressed total (~50.5 MB across ORT WASM + Hark v0.5 INT8 models & bg bank)
+  const expectedTotal = 50_500_000;
   let loadedBytes = 0;
   const onBytes = (delta, label) => {
     loadedBytes += delta;
@@ -148,15 +138,17 @@ async function initialize({ phrase = "Hey Jarvis", language = "en", sensitivity 
     self.postMessage({ type: "status", phase: "loading", label, progress });
   };
 
-  const cfgResp = await fetch("./models/hark_config.json?v=4");
+  const cfgResp = await fetch("./models/hark_config.json?v=5");
   if (!cfgResp.ok) throw new Error(`Failed to load hark_config.json (${cfgResp.status})`);
   config = await cfgResp.json();
 
-  const [ortWasm, s1Bytes, qcBytes, s2Bytes] = await Promise.all([
+  const [ortWasm, s1BinBytes, bgBankBytes, qcBytes, s2TextBytes, s2AudioBytes] = await Promise.all([
     fetchBytesWithProgress("./vendor/ort-wasm-simd-threaded.wasm", (d) => onBytes(d, "Loading engine…")),
-    fetchBytesWithProgress("./models/stage1_v4.onnx", (d) => onBytes(d, "Loading models…")),
-    fetchBytesWithProgress("./models/query_compiler_v4.onnx", (d) => onBytes(d, "Loading models…")),
-    fetchBytesWithProgress("./models/stage2_v4.onnx", (d) => onBytes(d, "Loading models…")),
+    fetchBytesWithProgress("./models/stage1_v5.bin", (d) => onBytes(d, "Loading models…")),
+    fetchBytesWithProgress("./models/bg_bank_v5.bin", (d) => onBytes(d, "Loading calibration…")),
+    fetchBytesWithProgress("./models/query_compiler_v5.onnx", (d) => onBytes(d, "Loading models…")),
+    fetchBytesWithProgress("./models/stage2_text_v5.onnx", (d) => onBytes(d, "Loading models…")),
+    fetchBytesWithProgress("./models/stage2_audio_v5.onnx", (d) => onBytes(d, "Loading models…")),
   ]);
 
   self.postMessage({ type: "status", phase: "compiling", label: "Almost ready…", progress: 0.95 });
@@ -166,18 +158,21 @@ async function initialize({ phrase = "Hey Jarvis", language = "en", sensitivity 
   ort.env.wasm.numThreads = 1;
 
   const opts = { executionProviders: ["wasm"], graphOptimizationLevel: "all" };
-  const [s1Session, qcSession] = await Promise.all([
-    ort.InferenceSession.create(s1Bytes, opts),
+  const espBin = dsp.parseEspV5Bin(s1BinBytes);
+  const bgBank = dsp.parseBgBankV5(bgBankBytes);
+
+  const [qcSession, s2TextSession] = await Promise.all([
     ort.InferenceSession.create(qcBytes, opts),
-    setupStage2(ortWasm, s2Bytes),
+    ort.InferenceSession.create(s2TextBytes, opts),
+    setupStage2(ortWasm, s2AudioBytes),
   ]);
-  sessions = { s1Session, qcSession };
+  assets = { qcSession, s2TextSession, espBin, bgBank };
 
   currentSensitivity = sensitivity;
-  currentTarget = await dsp.enrollPhraseV4(phrase, language, config, ort, qcSession, currentSensitivity);
+  currentTarget = await dsp.enrollPhraseV5(phrase, language, config, ort, assets, currentSensitivity);
+  syncStage2Target(currentTarget);
   stream = new HarkWebStream({
-    ort,
-    s1Session,
+    espBin,
     config,
     target: currentTarget,
     verify: verifyStage2,
@@ -223,19 +218,19 @@ self.onmessage = (ev) => {
   if (msg.type === "enroll") {
     latestEnrollReqId = msg.requestId || latestEnrollReqId + 1;
     enqueue(async () => {
-      if (!config || !stream || !sessions) return;
-      // Skip superseded enroll requests if the user kept typing
+      if (!config || !stream || !assets) return;
       if (msg.requestId && msg.requestId < latestEnrollReqId) return;
       try {
         if (msg.sensitivity) currentSensitivity = msg.sensitivity;
-        currentTarget = await dsp.enrollPhraseV4(
+        currentTarget = await dsp.enrollPhraseV5(
           msg.phrase,
           msg.language || "en",
           config,
           ort,
-          sessions.qcSession,
+          assets,
           currentSensitivity
         );
+        syncStage2Target(currentTarget);
         stream.setTarget(currentTarget);
         streamEpoch += 1;
         appliedEnrollReqId = latestEnrollReqId;
@@ -246,8 +241,8 @@ self.onmessage = (ev) => {
           target: publicTargetSummary(currentTarget),
         });
       } catch (err) {
-        // Clear active target so stale audio cannot trigger on the previous phrase
         currentTarget = null;
+        syncStage2Target(null);
         stream.setTarget(null);
         streamEpoch += 1;
         appliedEnrollReqId = latestEnrollReqId;
@@ -276,7 +271,6 @@ self.onmessage = (ev) => {
     const reqAtArrival = latestEnrollReqId;
     enqueue(async () => {
       if (!stream) return;
-      // Drop audio chunks queued before a pending wake-word change finishes
       if (latestEnrollReqId !== appliedEnrollReqId || reqAtArrival < latestEnrollReqId) {
         return;
       }
@@ -285,7 +279,6 @@ self.onmessage = (ev) => {
       const tPush = performance.now();
       const res = await stream.push(samples);
       const pushMs = performance.now() - tPush;
-      // Stage-1 cost per 80 ms chunk, measured only on chunks without a Stage-2 run
       if (stream.perf.s2Runs === runsBefore) {
         perfS1Ms = perfS1Ms === null ? pushMs : perfS1Ms * 0.9 + pushMs * 0.1;
       }
@@ -313,15 +306,14 @@ self.onmessage = (ev) => {
 
   if (msg.type === "test_clip") {
     enqueue(async () => {
-      if (!stream || !sessions || !currentTarget) return;
+      if (!stream || !assets || !currentTarget) return;
       try {
         const samples = msg.samples instanceof Float32Array ? msg.samples : new Float32Array(msg.samples);
         const padded = new Float32Array(samples.length + 8000);
         padded.set(samples, 0);
 
         const clipStream = new HarkWebStream({
-          ort,
-          s1Session: sessions.s1Session,
+          espBin: assets.espBin,
           config,
           target: currentTarget,
           verify: verifyStage2,

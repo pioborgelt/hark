@@ -1,12 +1,12 @@
-import { CausalLogMelNorm48Stream, EspV4Decoder, quantizeUnitToInt8 } from "./hark-dsp.js";
+import { CausalLogMelNorm48Stream, EspV5Decoder, JsEspV5Encoder } from "./hark-dsp.js";
 
 const FRAME_SAMPLES = 320; // 20 ms @ 16 kHz
 const MAX_VERIFY_QUEUE = 3;
 
 /**
- * Stateful Hark-v4 two-stage streaming wake-word session matching `hark.v4_runtime.HarkV4Stream`.
- * - Stage 1: Causal 543 KB INT8-folded `HarkEspV4Encoder` + `EspV4Decoder` (all 8 languages).
- * - Stage 2: 2.0 s Whisper-Base audio-text verifier (`stage2_v4.onnx`) with 8 deterministic foils.
+ * Stateful Hark v0.5 two-stage streaming wake-word session matching `hark.v5_runtime.HarkV5Stream`.
+ * - Stage 1: Native JS 543 KB INT8-folded `HarkEspV5Encoder` + `EspV5Decoder` (Gap-Viterbi + Z-cal + Peak-Hold).
+ * - Stage 2: 2.0 s Dynamic-INT8 Whisper-Base verifier (`stage2_audio_v5.onnx`) with pre-encoded cohort.
  */
 export class HarkWebStream {
   /**
@@ -15,10 +15,9 @@ export class HarkWebStream {
    * Stage 2 works in its own worker, and verdicts arrive later through `onVerdict`.
    * Without it (clip tests) `push`/`flush` wait and return the verdicts directly.
    */
-  constructor({ ort, s1Session, config, target, verify, asyncVerify = false, onVerdict = null }) {
+  constructor({ espBin, config, target, verify, asyncVerify = false, onVerdict = null }) {
     this.perf = { melMs: null, s2Ms: null, s2Runs: 0 };
-    this.ort = ort;
-    this.s1 = s1Session;
+    this.espBin = espBin;
     this.verify = verify;
     this.asyncVerify = asyncVerify;
     this.onVerdict = onVerdict;
@@ -29,10 +28,11 @@ export class HarkWebStream {
     this.s1Cfg = config.stage1;
     this.s2Cfg = config.stage2;
     this.windowSamples = this.s2Cfg.window_samples || 32000;
-    this.postFrames = this.s2Cfg.post_frames || 14;
+    this.postFrames = this.s2Cfg.post_frames ?? 4;
     this.cooldownFrames = Math.max(1, Math.round((this.s2Cfg.cooldown_seconds ?? 1.2) / 0.02));
     this.maxAudioSamples = Math.max(16000 * 6, this.windowSamples * 3);
     this.target = target;
+    this.encoder = new JsEspV5Encoder(espBin);
     this.reset();
   }
 
@@ -46,42 +46,27 @@ export class HarkWebStream {
       this.decoder = null;
       return;
     }
-    this.decoder = new EspV4Decoder(
-      this.target.qS8,
-      this.target.sal,
-      this.target.L,
-      this.target.latDim,
-      this.s1Cfg.fg_veto_scale,
-      this.target.s1Threshold
-    );
+    this.decoder = new EspV5Decoder(this.target, {
+      threshold: this.target.s1Threshold,
+      useCalibration: true,
+    });
   }
 
   reset() {
-    const { Tensor } = this.ort;
     this.frontend = new CausalLogMelNorm48Stream(this.s1Cfg);
-    this.s1State = {
-      stem_hist: new Tensor(
-        "float32",
-        new Float32Array(this.s1Cfg.bins * this.s1Cfg.stem_ctx),
-        [1, this.s1Cfg.bins, this.s1Cfg.stem_ctx]
-      ),
-    };
-    this.s1Cfg.block_ctxs.forEach((ctx, i) => {
-      this.s1State[`b${i}`] = new Tensor(
-        "float32",
-        new Float32Array(this.s1Cfg.hidden * ctx),
-        [1, this.s1Cfg.hidden, ctx]
-      );
-    });
+    this.encoder.reset();
     this.audioRing = new Float32Array(0);
     this.audioBase = 0;
     this.globalFrame = 0;
     this.pending = [];
     this.lastEmittedFrame = -100000;
-    // drop queued Stage-2 work; a result still in flight is ignored via the epoch
     this.epoch += 1;
     this.verifyQueue = [];
     this._rebuildDecoder();
+  }
+
+  _suppressed(cand) {
+    return cand.endFrame - this.lastEmittedFrame <= this.cooldownFrames || cand.startFrame < this.lastEmittedFrame;
   }
 
   async push(samples) {
@@ -112,19 +97,7 @@ export class HarkWebStream {
     let frontierChars = 0;
 
     if (T > 0) {
-      const { Tensor } = this.ort;
-      const feeds = {
-        features: new Tensor("float32", feats, [1, T, this.s1Cfg.bins]),
-        ...this.s1State,
-      };
-      const out = await this.s1.run(feeds);
-      this.s1State = { stem_hist: out.next_stem_hist };
-      for (let i = 0; i < this.s1Cfg.block_ctxs.length; i++) {
-        this.s1State[`b${i}`] = out[`next_b${i}`];
-      }
-
-      const hS8 = quantizeUnitToInt8(out.h_lat.data, T, this.s1Cfg.lat_dim);
-      const fgLogit = out.fg_logit.data;
+      const { hS8, fgLogit } = this.encoder.encode(feats, T);
       const decRes = this.decoder.push(hS8, fgLogit, T);
       for (const ev of decRes.events) {
         this.pending.push({
@@ -155,6 +128,17 @@ export class HarkWebStream {
   }
 
   async flush() {
+    if (this.decoder && this.target) {
+      for (const ev of this.decoder.flush()) {
+        this.pending.push({
+          target: this.target,
+          endFrame: ev.endFrame,
+          startFrame: ev.startFrame,
+          s1Score: ev.score,
+          rmsDbfs: -40.0,
+        });
+      }
+    }
     return this._evaluateReady(true);
   }
 
@@ -176,7 +160,7 @@ export class HarkWebStream {
         continue;
       }
       const expired = stop - this.windowSamples < this.audioBase && this.audioBase > 0;
-      if (expired || cand.endFrame - this.lastEmittedFrame <= this.cooldownFrames) {
+      if (expired || this._suppressed(cand)) {
         continue;
       }
       ready.push({ cand, stop: Math.min(stop, audioEnd) });
@@ -184,6 +168,7 @@ export class HarkWebStream {
     this.pending = remaining;
 
     for (const { cand, stop } of ready) {
+      if (this._suppressed(cand)) continue;
       const startRel = Math.max(0, stop - this.windowSamples - this.audioBase);
       const endRel = Math.max(startRel, stop - this.audioBase);
       const slice = this.audioRing.subarray(startRel, endRel);
@@ -196,7 +181,6 @@ export class HarkWebStream {
 
       if (this.asyncVerify) {
         this.verifyQueue.push({ cand, win });
-        // on a slow device keep only the newest few instead of building a backlog
         while (this.verifyQueue.length > MAX_VERIFY_QUEUE) this.verifyQueue.shift();
         continue;
       }
@@ -217,8 +201,7 @@ export class HarkWebStream {
     if (this.verifyInFlight) return;
     while (this.verifyQueue.length > 0) {
       const { cand, win } = this.verifyQueue.shift();
-      // a detection that came back meanwhile may have put this one into cooldown
-      if (cand.endFrame - this.lastEmittedFrame <= this.cooldownFrames) continue;
+      if (this._suppressed(cand)) continue;
       const epoch = this.epoch;
       this.verifyInFlight = true;
       this.verify(win, cand.target).then(

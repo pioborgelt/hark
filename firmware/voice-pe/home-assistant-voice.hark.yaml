@@ -20,7 +20,7 @@
 substitutions:
   hark_mute_switch: master_mute_switch
   # Release version; the update entity compares it with the manifest
-  hark_fw_version: 26.11.0-hark2
+  hark_fw_version: 26.11.0-hark5
   hark_update_source: https://pioborgelt.github.io/hark/firmware/voice-pe/manifest.json
 
 packages:
@@ -37,6 +37,7 @@ packages:
         - ble.enable:
   home-assistant-voice: !include home-assistant-voice.yaml
   hark-streaming: !include hark-streaming.yaml
+  hark-stage1: !include hark-stage1.yaml
 
 esphome:
   project:
@@ -56,6 +57,7 @@ update:
     source: ${hark_update_source}
 
 wifi:
+  power_save_mode: NONE
   on_connect:
     - delay: 5s  # Gives time for improv results to be transmitted
     - ble.disable:

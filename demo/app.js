@@ -106,10 +106,10 @@ const SIG_R = 104;
 const SIG_G = 148;
 const SIG_B = 255;
 
-const worker = new Worker("./worker.js?v=12");
+const worker = new Worker("./worker.js?v=13");
 // Stage 2 gets its own worker so a slow verification never stalls Stage 1 or the UI.
 // The two workers talk directly over a MessageChannel.
-const s2Worker = new Worker("./s2-worker.js?v=1");
+const s2Worker = new Worker("./s2-worker.js?v=2");
 {
   const channel = new MessageChannel();
   s2Worker.postMessage({ type: "port" }, [channel.port2]);
@@ -657,7 +657,7 @@ worker.onmessage = (e) => {
 
     if (msg.bestS1Score !== null && Number.isFinite(msg.bestS1Score)) {
       s1Val.textContent = msg.bestS1Score.toFixed(2);
-      const s1Pct = Math.max(0, Math.min(100, (msg.bestS1Score / 0.6) * 100));
+      const s1Pct = Math.max(0, Math.min(100, ((msg.bestS1Score + 4.0) / 8.0) * 100));
       s1Bar.style.width = `${s1Pct}%`;
     } else {
       s1Val.textContent = "listening";

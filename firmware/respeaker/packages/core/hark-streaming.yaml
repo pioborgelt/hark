@@ -32,9 +32,9 @@
 substitutions:
   hark_mute_switch: mic_mute_switch
   # True while a real conversation runs: a pipeline runs and it is not just
-  # streaming while waiting for the wake word.
+  # streaming while waiting for the wake word or silently verifying Stage 2.
   hark_in_conversation: >-
-    (id(va).is_running() && !(id(hark_streaming_run) &&
+    (id(va).is_running() && !id(hark_split_verifying) && !(id(hark_streaming_run) &&
     (id(voice_assistant_phase) == ${voice_assist_idle_phase_id} ||
     id(voice_assistant_phase) == ${voice_assist_error_phase_id})))
 
@@ -46,6 +46,20 @@ globals:
     initial_value: 'false'
   # The current pipeline run was started by the streaming logic (continuous)
   - id: hark_streaming_run
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # The current one-shot pipeline run was triggered by on-device Hark Stage 1
+  # (waiting for Home Assistant Stage-2 Whisper-Base verification)
+  - id: hark_split_run
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: hark_split_verifying
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: hark_split_mode
     type: bool
     restore_value: no
     initial_value: 'false'
@@ -131,11 +145,11 @@ voice_assistant:
     - lambda: if (id(hark_runs_open) > 0) id(hark_runs_open)--;
   on_client_disconnected:
     - lambda: id(hark_runs_open) = 0;
-  # Home Assistant detected the wake word (only possible while streaming)
+  # Home Assistant detected the wake word (continuous streaming or Split Mode Stage 2)
   on_wake_word_detected:
     - if:
         condition:
-          lambda: return id(hark_streaming_run);
+          lambda: return id(hark_streaming_run) || id(hark_split_run);
         then:
           - script.stop: hark_finish_conversation
           - lambda: |-
@@ -143,6 +157,14 @@ voice_assistant:
               id(hark_error_count) = 0;
               id(voice_assistant_phase) = ${voice_assist_waiting_for_command_phase_id};
           - script.execute: control_leds
+          - if:
+              condition:
+                switch.is_on: wake_sound
+              then:
+                - script.execute:
+                    id: play_sound
+                    priority: true
+                    sound_file: "wake_word_triggered_sound"
           - mixer_speaker.apply_ducking:
               id: media_mixing_input
               decibel_reduction: 20
@@ -153,7 +175,7 @@ voice_assistant:
   on_listening:
     - if:
         condition:
-          lambda: return id(hark_streaming_run);
+          lambda: return id(hark_streaming_run) || id(hark_split_run);
         then:
           - script.stop: hark_finish_conversation
           - lambda: id(hark_needs_cleanup) = true;
@@ -429,6 +451,11 @@ text_sensor:
     # Publishes only on change
     lambda: |-
       auto compute = [&]() -> std::string {
+        if (id(hark_split_mode)) {
+          if (id(${hark_mute_switch}).state) return std::string("Hark Stage 1 paused (muted)");
+          if (id(hark_split_run)) return std::string("Hark Stage 1 -> HA Stage 2");
+          return std::string("Hark Stage 1 local (0% Wi-Fi idle)");
+        }
         if (!id(hark_ha_mode)) return std::string("off (wake word on device)");
         if (id(va).get_api_connection() == nullptr) return std::string("off (no Home Assistant connection)");
         if (id(${hark_mute_switch}).state) return std::string("off (muted)");

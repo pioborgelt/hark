@@ -1,0 +1,264 @@
+# =============================================================================
+# Hark v0.5 On-Device ESP32-S3 Stage 1 + Split-Mode Package
+#
+# Runs the universal 8-language, 100% phoneme-free folded-INT8 Hark v0.5 Stage-1
+# encoder (PIE 128-bit SIMD, ~543 KB Flash, ~28 KB SRAM) locally on Core 1 with
+# 0% idle Wi-Fi audio streaming!
+#
+# On Stage-1 detection:
+#   1. Snapshots the last 1.6 s PCM16 pre-roll from PSRAM into VoiceAssistant.
+#   2. Opens a one-shot HA Assist pipeline run with `use_wake_word = true`.
+#   3. Streams the 1.6 s pre-roll + live speech to Home Assistant's Wyoming
+#      Hark v0.5 Stage-2 Whisper-Base verifier.
+#   4. If Stage 2 confirms: chime/ducking/LED activate and STT receives the live
+#      command seamlessly. If Stage 2 rejects within 3.0 s: silently cancels with
+#      zero LED flash, zero chime, and returns to 0% Wi-Fi idle.
+#
+# Any custom wake phrase in DE/EN/SV/FR/ES/IT/NL/PL can be pushed live over
+# Wi-Fi via the ESPHome API action `set_hark_wake_word` (~1.3-1.8 KB HKWPv5 packet).
+# =============================================================================
+
+substitutions:
+  hark_s1_model_file: ../../../artifacts/hark-v5-release/hark_esp_v5_h208_int8.bin
+  hark_s1_default_packet_file: ../../../artifacts/hark-v5-release/okay_haus_h208.hkwp5
+  hark_s1_default_phrase: "Okay Haus"
+  hark_s1_threshold: "-0.60"
+
+hark_stage1:
+  id: hark_s1
+  microphone:
+    microphone: i2s_mics
+    channels: 0
+    gain_factor: 4
+  model_file: ${hark_s1_model_file}
+  default_packet_file: ${hark_s1_default_packet_file}
+  default_phrase: ${hark_s1_default_phrase}
+  threshold: ${hark_s1_threshold}
+  hold_frames: 0
+  preroll_ms: 1600
+  task_core: 1
+  auto_start: false
+  on_wake_word_detected:
+    - lambda: |-
+        if (!id(hark_split_mode)) return;
+        if (id(${hark_mute_switch}).state || id(init_in_progress)) return;
+        if (id(timer_ringing).state) return;
+        auto *assistant = id(va);
+        if (assistant->is_running() || assistant->get_api_connection() == nullptr) return;
+
+        // Zero internal-SRAM allocation: copy directly from Stage-1 PSRAM ringbuffer into VA PSRAM buffer!
+        const size_t cap = id(hark_s1).get_preroll_capacity_samples();
+        size_t n = 0;
+        if (int16_t *dst = assistant->prepare_preroll_buffer(cap)) {
+          n = id(hark_s1).copy_preroll_pcm(dst, cap);
+          assistant->commit_preroll_samples(n);
+        }
+        ESP_LOGI("hark_s1", "Split-mode Stage-1 trigger '%s' (score=%.3f), sending %u pre-roll samples to HA Stage 2",
+                 phrase.c_str(), score, (unsigned) n);
+        id(hark_split_run) = true;
+        id(hark_split_verifying) = true;
+        id(hark_needs_cleanup) = false;
+        id(hark_runs_open) = 1;
+        id(hark_run_started_ms) = millis();
+        assistant->set_use_wake_word(true);
+        assistant->set_wake_word("");
+        assistant->request_start(false, true);
+    - script.execute: hark_split_verify_watchdog
+
+select:
+  - id: !extend wake_word_engine_location
+    options:
+      - Hark Split (ESP32 Stage 1)
+    on_value:
+      - lambda: |-
+          id(hark_split_mode) = (x == "Hark Split (ESP32 Stage 1)");
+          if (id(hark_split_mode)) {
+            if (id(mww).is_running()) id(mww).stop();
+            if (!id(init_in_progress) && !id(${hark_mute_switch}).state) {
+              id(hark_s1).start();
+            }
+          } else {
+            id(hark_s1).stop();
+            id(hark_split_run) = false;
+            id(hark_split_verifying) = false;
+            id(va).clear_preroll();
+            if (!id(hark_ha_mode)) id(va).set_use_wake_word(false);
+            if (!id(init_in_progress) && !id(mww).is_running()) id(mww).start();
+          }
+
+number:
+  - platform: template
+    id: hark_s1_threshold_number
+    name: Hark Stage 1 threshold
+    icon: mdi:tune-vertical
+    entity_category: config
+    min_value: -1.50
+    max_value: 2.50
+    step: 0.05
+    optimistic: true
+    restore_value: true
+    initial_value: ${hark_s1_threshold}
+    set_action:
+      - lambda: id(hark_s1).set_threshold(x);
+    on_value:
+      - lambda: id(hark_s1).set_threshold(x);
+
+api:
+  actions:
+    - action: set_hark_wake_word
+      variables:
+        phrase: string
+        packet_base64: string
+        threshold: float
+      then:
+        - lambda: |-
+            bool ok = id(hark_s1).load_packet_base64(phrase, packet_base64, threshold);
+            if (ok && threshold > -99.0f && threshold == threshold) {
+              float clamped = std::max(-1.50f, std::min(2.50f, threshold));
+              auto call = id(hark_s1_threshold_number).make_call();
+              call.set_value(clamped);
+              call.perform();
+            }
+
+voice_assistant:
+  on_client_connected:
+    - lambda: |-
+        if (id(hark_split_mode)) {
+          if (id(mww).is_running()) id(mww).stop();
+          if (!id(${hark_mute_switch}).state) id(hark_s1).start();
+        }
+  on_wake_word_detected:
+    - if:
+        condition:
+          lambda: return id(hark_split_run);
+        then:
+          - script.stop: hark_split_verify_watchdog
+          - lambda: |-
+              id(hark_split_verifying) = false;
+              ESP_LOGI("hark_s1", "Split-mode Stage-2 confirmed in %u ms from Stage-1 trigger!",
+                       (unsigned) (millis() - id(hark_run_started_ms)));
+  on_end:
+    - if:
+        condition:
+          lambda: return id(hark_split_run);
+        then:
+          - script.stop: hark_split_verify_watchdog
+          - lambda: |-
+              id(hark_split_verifying) = false;
+              id(hark_split_run) = false;
+              id(va).clear_preroll();
+              id(va).set_use_wake_word(false);
+  on_error:
+    - if:
+        condition:
+          lambda: return id(hark_split_run);
+        then:
+          - script.stop: hark_split_verify_watchdog
+          - lambda: |-
+              id(hark_split_verifying) = false;
+              id(hark_split_run) = false;
+              id(va).clear_preroll();
+              id(va).set_use_wake_word(false);
+
+interval:
+  - interval: 2s
+    then:
+      - lambda: |-
+          const bool should_run = id(hark_split_mode) && !id(init_in_progress) && !id(${hark_mute_switch}).state;
+          if (should_run && !id(hark_s1).is_running()) {
+            id(hark_s1).start();
+          } else if (!should_run && id(hark_s1).is_running()) {
+            id(hark_s1).stop();
+          }
+
+script:
+  - id: hark_split_verify_watchdog
+    mode: restart
+    then:
+      - delay: 3000ms
+      - lambda: |-
+          if (id(hark_split_verifying)) {
+            ESP_LOGI("hark_s1", "HA Stage-2 rejected or timed out; silently returning to 0%% Wi-Fi idle");
+            id(hark_split_verifying) = false;
+            id(hark_split_run) = false;
+            id(va).clear_preroll();
+            id(va).set_use_wake_word(false);
+            id(va).request_stop();
+          }
+
+sensor:
+  - platform: template
+    id: hark_s1_frame_ms_sensor
+    name: Hark Stage 1 frame time
+    icon: mdi:speedometer
+    unit_of_measurement: ms
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: return id(hark_s1).get_avg_frame_ms();
+  - platform: template
+    id: hark_s1_max_frame_ms_sensor
+    name: Hark Stage 1 max frame time
+    icon: mdi:speedometer-slow
+    unit_of_measurement: ms
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: 10s
+    lambda: return id(hark_s1).get_max_frame_ms();
+  - platform: template
+    id: hark_s1_score_sensor
+    name: Hark Stage 1 score
+    icon: mdi:waveform
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    update_interval: 2s
+    lambda: return id(hark_s1).get_last_score();
+  - platform: template
+    id: hark_s1_detections_sensor
+    name: Hark Stage 1 triggers
+    icon: mdi:counter
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 2s
+    lambda: return static_cast<float>(id(hark_s1).get_detection_count());
+
+text_sensor:
+  - platform: template
+    id: hark_s1_phrase_sensor
+    name: Hark Stage 1 phrase
+    icon: mdi:message-text-outline
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: |-
+      auto p = id(hark_s1).get_active_phrase();
+      if (id(hark_s1_phrase_sensor).has_state() && id(hark_s1_phrase_sensor).state == p) return {};
+      return p;
+
+binary_sensor:
+  - platform: template
+    id: hark_s1_running_sensor
+    name: Hark Stage 1 active
+    icon: mdi:chip
+    entity_category: diagnostic
+    lambda: return id(hark_s1).is_running();
+  - platform: template
+    id: hark_s1_pie_ok_sensor
+    name: Hark Stage 1 PIE SIMD OK
+    icon: mdi:check-decagram
+    entity_category: diagnostic
+    lambda: return id(hark_s1).get_pie_self_test_ok();
+
+# Internal SRAM headroom: Stage 1 (model arena, task stack, pre-roll) leaves ~50-60 KB of
+# internal SRAM free. Starting a music stream allocates the HTTP decoder task stacks in internal
+# SRAM as well; when Stage 1 then triggered on speech in the music, the voice assistant's
+# microphone allocations failed and the device aborted (reproduced 2/2, 2026-12-06). These task
+# stacks run fine from PSRAM (the mixer already does), so move them there.
+media_source:
+  - id: !extend http_announcement_source
+    task_stack_in_psram: true
+  - id: !extend http_media_source
+    task_stack_in_psram: true
+
+sendspin:
+  id: sendspin_hub
+  task_stack_in_psram: true

@@ -1,9 +1,10 @@
 /**
- * Exact JavaScript port of Hark-v4 (100% phoneme-free) signal processing:
- * - CausalLogMelNorm48 (Stage-1 causal 50 Hz 48-bin Log-Mel + 1-pole RMS-AGC)
- * - WhisperLogMel80 (Stage-2 exact OpenAI Whisper 80-bin Slaney Log-Mel @ 2.0 s)
+ * Exact JavaScript port of Hark v0.5 (Zero-PyTorch, 100% phoneme-free, 8 languages) DSP & Stage 1:
+ * - CausalLogMelNorm48Stream (Stage-1 causal 50 Hz 48-bin Log-Mel + 1-pole RMS-AGC)
+ * - JsEspV5Encoder (direct native JS runner for 543 KB folded-INT8 `HKEV5I8` Stage-1 binary)
+ * - EspV5Decoder (Gap-Viterbi + background-contrastive `null_s8` + Z-Calibration + Peak-Hold)
+ * - WhisperLogMel80Frontend (Stage-2 Whisper 80-bin Slaney Log-Mel with 0.32 s local-RMS AGC)
  * - UTF-8 byte encoding & deterministic character foil generator
- * - EspV4Decoder (monotonic character-embedding Viterbi + on-chip Reels gate)
  */
 
 export const BOS_ID = 256;
@@ -78,13 +79,10 @@ class FFT512 {
 
 /**
  * Exact 400-point real DFT (`400 = 16 x 25` Cooley-Tukey) for OpenAI Whisper STFT.
- * Runs 200 frames in ~2 ms in JS with <1e-5 error vs `torch.stft(..., n_fft=400)`.
+ * Runs 200 frames in ~2 ms in JS with <1e-5 error vs `np.fft.rfft(..., n=400)`.
  */
 class FFT400 {
   constructor() {
-    this.N1 = 16;
-    this.N2 = 25;
-    // Precompute 25-pt DFT twiddles
     this.c25 = new Float64Array(25 * 25);
     this.s25 = new Float64Array(25 * 25);
     for (let k = 0; k < 25; k++) {
@@ -94,7 +92,6 @@ class FFT400 {
         this.s25[k * 25 + n] = Math.sin(ang);
       }
     }
-    // Precompute 16-pt DFT twiddles (radix-2 bit-rev)
     this.rev16 = new Uint8Array([0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]);
     this.c16 = new Float64Array(8);
     this.s16 = new Float64Array(8);
@@ -103,7 +100,6 @@ class FFT400 {
       this.c16[k] = Math.cos(ang);
       this.s16[k] = Math.sin(ang);
     }
-    // Twiddle factors W_400^(n1 * k2) for n1 in 0..15, k2 in 0..24
     this.twC = new Float64Array(16 * 25);
     this.twS = new Float64Array(16 * 25);
     for (let n1 = 0; n1 < 16; n1++) {
@@ -121,7 +117,6 @@ class FFT400 {
 
   powerSpectrum201(windowed400, out201) {
     const { c25, s25, rev16, c16, s16, twC, twS, tmpRe, tmpIm, r16, i16 } = this;
-    // Step 1: 16 DFTs of length 25 (input is real: x[n1 + 16*n2])
     for (let n1 = 0; n1 < 16; n1++) {
       const twBase = n1 * 25;
       for (let k2 = 0; k2 < 25; k2++) {
@@ -140,7 +135,6 @@ class FFT400 {
         tmpIm[idx] = sr * wi + si * wr;
       }
     }
-    // Step 2: 25 radix-2 FFTs of length 16; output index k = k2 + 25*k1
     for (let k2 = 0; k2 < 25; k2++) {
       const base = k2 * 16;
       for (let i = 0; i < 16; i++) {
@@ -177,7 +171,7 @@ class FFT400 {
   }
 }
 
-/** Exact streaming port of `hark.esp_v4_model.CausalLogMelNorm48`. */
+/** Exact streaming port of `hark.v5_runtime.NumpyEspV5Stream.features`. */
 export class CausalLogMelNorm48Stream {
   constructor(cfg) {
     this.bins = cfg.bins;
@@ -278,12 +272,279 @@ export class CausalLogMelNorm48Stream {
   }
 }
 
-/** Exact port of `hark.v4_whisper_verifier.WhisperLogMel80` for a 2.0 s (32,000-sample) clip. */
+/** Parse a Hark v0.5 folded-INT8 `HKEV5I8` Stage-1 binary (543 KB h208 or 263 KB h144). */
+export function parseEspV5Bin(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const magic = String.fromCharCode(u8[0], u8[1], u8[2], u8[3], u8[4], u8[5], u8[6], u8[7]);
+  if (magic !== "HKEV5I8\0") {
+    throw new Error(`Invalid HKEV5I8 magic: ${JSON.stringify(magic)}`);
+  }
+  const version = dv.getUint16(8, true);
+  const bins = dv.getUint16(10, true);
+  const hidden = dv.getUint16(12, true);
+  const latDim = dv.getUint16(14, true);
+  const nLayers = dv.getUint16(16, true);
+  const fgVetoScale = dv.getFloat32(18, true);
+  const nullWeight = dv.getFloat32(22, true);
+  let pos = 26;
+
+  const nullS8 = new Int8Array(latDim);
+  for (let i = 0; i < latDim; i++) {
+    nullS8[i] = dv.getInt8(pos + i);
+  }
+  pos += latDim;
+  pos = (pos + 3) & ~3;
+
+  const layers = [];
+  for (let li = 0; li < nLayers; li++) {
+    const cOut = dv.getUint16(pos, true);
+    const cIn = dv.getUint16(pos + 2, true);
+    const kSz = dv.getUint16(pos + 4, true);
+    const groups = dv.getUint16(pos + 6, true);
+    const dilation = dv.getUint16(pos + 8, true);
+    const kChk = dv.getUint16(pos + 10, true);
+    pos += 12;
+
+    const nW = cOut * cIn * kSz;
+    const wOff = pos;
+    pos += nW;
+    pos = (pos + 3) & ~3;
+
+    const scales = new Float32Array(cOut);
+    for (let o = 0; o < cOut; o++) {
+      scales[o] = dv.getFloat32(pos + o * 4, true);
+    }
+    pos += cOut * 4;
+
+    const bias = new Float32Array(cOut);
+    for (let o = 0; o < cOut; o++) {
+      bias[o] = dv.getFloat32(pos + o * 4, true);
+    }
+    pos += cOut * 4;
+
+    const weight = new Float32Array(nW);
+    const strideO = cIn * kSz;
+    for (let o = 0; o < cOut; o++) {
+      const sc = scales[o];
+      const base = o * strideO;
+      for (let j = 0; j < strideO; j++) {
+        weight[base + j] = dv.getInt8(wOff + base + j) * sc;
+      }
+    }
+    layers.push({ cOut, cIn, kSz, groups, dilation, kChk, weight, bias });
+  }
+
+  return { version, bins, hidden, latDim, fgVetoScale, nullWeight, nullS8, layers };
+}
+
+/**
+ * Pure-JS streaming `HarkEspV5Encoder` running directly from the 543 KB `HKEV5I8` binary.
+ * Bit-exact with `hark.v5_runtime.NumpyEspV5Stream.encode` and the ESP32-S3 C++ engine!
+ */
+export class JsEspV5Encoder {
+  constructor(espBin) {
+    this.bins = espBin.bins;
+    this.hidden = espBin.hidden;
+    this.latDim = espBin.latDim;
+    const layers = espBin.layers;
+
+    const stem = layers[0];
+    this.stemK = stem.kSz;
+    this.stemCtx = stem.kSz - 1;
+    // Reorder stem weight from [cOut, bins, K] -> [cOut, K * bins] for tight inner loops
+    this.stemW = new Float32Array(stem.cOut * stem.kSz * stem.cIn);
+    for (let o = 0; o < stem.cOut; o++) {
+      for (let k = 0; k < stem.kSz; k++) {
+        for (let i = 0; i < stem.cIn; i++) {
+          this.stemW[(o * stem.kSz + k) * stem.cIn + i] =
+            stem.weight[(o * stem.cIn + i) * stem.kSz + k];
+        }
+      }
+    }
+    this.stemB = stem.bias;
+
+    this.blocks = [];
+    for (let idx = 1; idx < layers.length - 2; idx += 2) {
+      const dw = layers[idx];
+      const pw = layers[idx + 1];
+      const kSz = dw.kSz;
+      const dil = dw.dilation;
+      const ctx = (kSz - 1) * dil;
+      // dw.weight is [C, 1, K] -> transpose to [K, C] for contiguous SIMD-like inner loop
+      const dwKC = new Float32Array(kSz * this.hidden);
+      for (let c = 0; c < this.hidden; c++) {
+        for (let k = 0; k < kSz; k++) {
+          dwKC[k * this.hidden + c] = dw.weight[c * kSz + k];
+        }
+      }
+      this.blocks.push({
+        kSz,
+        dil,
+        ctx,
+        dwKC,
+        dwB: dw.bias,
+        pwW: pw.weight, // [hidden, hidden] row-major
+        pwB: pw.bias,
+      });
+    }
+
+    this.latW = layers[layers.length - 2].weight; // [latDim, hidden]
+    this.latB = layers[layers.length - 2].bias;
+    this.fgW = layers[layers.length - 1].weight; // [1, hidden]
+    this.fgB = layers[layers.length - 1].bias[0];
+
+    this._hFrame = new Float32Array(this.hidden);
+    this._yFrame = new Float32Array(this.hidden);
+    this._zFrame = new Float32Array(this.hidden);
+    this._stemIn = new Float32Array(this.stemK * this.bins);
+    this._latFrame = new Float32Array(this.latDim);
+    this.reset();
+  }
+
+  reset() {
+    this.stemHist = new Float32Array(this.stemCtx * this.bins);
+    this.hists = this.blocks.map((b) => ({
+      buf: new Float32Array((b.ctx + 1) * this.hidden),
+      pos: 0,
+      len: b.ctx + 1,
+    }));
+  }
+
+  encode(feats, T) {
+    const { bins, hidden, latDim, stemK, stemCtx, stemW, stemB, blocks, latW, latB, fgW, fgB } = this;
+    const hS8 = new Int8Array(T * latDim);
+    const fgOut = new Float32Array(T);
+    const h = this._hFrame;
+    const y = this._yFrame;
+    const z = this._zFrame;
+    const stemIn = this._stemIn;
+    const lat = this._latFrame;
+    const stemInLen = stemK * bins;
+
+    for (let t = 0; t < T; t++) {
+      // Build stem input window [stemHist (stemCtx frames), current frame]
+      if (stemCtx > 0) {
+        stemIn.set(this.stemHist, 0);
+      }
+      const fOff = t * bins;
+      for (let i = 0; i < bins; i++) {
+        stemIn[stemCtx * bins + i] = feats[fOff + i];
+      }
+      // Advance stem history
+      if (stemCtx > 1) {
+        this.stemHist.copyWithin(0, bins);
+      }
+      if (stemCtx > 0) {
+        this.stemHist.set(feats.subarray(fOff, fOff + bins), (stemCtx - 1) * bins);
+      }
+
+      // Stem conv1d + ReLU6
+      for (let o = 0; o < hidden; o++) {
+        let acc = stemB[o];
+        const wOff = o * stemInLen;
+        for (let j = 0; j < stemInLen; j++) {
+          acc += stemIn[j] * stemW[wOff + j];
+        }
+        h[o] = acc <= 0.0 ? 0.0 : acc >= 6.0 ? 6.0 : acc;
+      }
+
+      // Residual depthwise-separable dilated causal blocks
+      for (let bi = 0; bi < blocks.length; bi++) {
+        const blk = blocks[bi];
+        const hist = this.hists[bi];
+        const hLen = hist.len;
+        const curPos = hist.pos;
+        hist.buf.set(h, curPos * hidden);
+
+        // Depthwise causal conv + ReLU6
+        const dwB = blk.dwB;
+        const dwKC = blk.dwKC;
+        const kSz = blk.kSz;
+        const dil = blk.dil;
+        for (let c = 0; c < hidden; c++) y[c] = dwB[c];
+        for (let k = 0; k < kSz; k++) {
+          const back = (kSz - 1 - k) * dil;
+          let slot = curPos - back;
+          if (slot < 0) slot += hLen;
+          const xOff = slot * hidden;
+          const wOff = k * hidden;
+          for (let c = 0; c < hidden; c++) {
+            y[c] += hist.buf[xOff + c] * dwKC[wOff + c];
+          }
+        }
+        for (let c = 0; c < hidden; c++) {
+          const v = y[c];
+          y[c] = v <= 0.0 ? 0.0 : v >= 6.0 ? 6.0 : v;
+        }
+        hist.pos = curPos + 1 === hLen ? 0 : curPos + 1;
+
+        // Pointwise 1x1 conv + ReLU6 + residual add
+        const pwW = blk.pwW;
+        const pwB = blk.pwB;
+        for (let o = 0; o < hidden; o++) {
+          let acc = pwB[o];
+          const wOff = o * hidden;
+          for (let c = 0; c < hidden; c++) {
+            acc += y[c] * pwW[wOff + c];
+          }
+          z[o] = acc <= 0.0 ? 0.0 : acc >= 6.0 ? 6.0 : acc;
+        }
+        for (let o = 0; o < hidden; o++) {
+          h[o] += z[o];
+        }
+      }
+
+      // Latent head + L2 norm + INT8 quantization
+      let normSq = 0.0;
+      for (let d = 0; d < latDim; d++) {
+        let acc = latB[d];
+        const wOff = d * hidden;
+        for (let c = 0; c < hidden; c++) {
+          acc += h[c] * latW[wOff + c];
+        }
+        lat[d] = acc;
+        normSq += acc * acc;
+      }
+      const inv = 127.0 / Math.max(Math.sqrt(normSq), 1e-6);
+      const dstOff = t * latDim;
+      for (let d = 0; d < latDim; d++) {
+        let q = Math.round(lat[d] * inv);
+        if (q < -127) q = -127;
+        else if (q > 127) q = 127;
+        hS8[dstOff + d] = q;
+      }
+
+      // Foreground-speech logit
+      let fg = fgB;
+      for (let c = 0; c < hidden; c++) {
+        fg += h[c] * fgW[c];
+      }
+      fgOut[t] = fg;
+    }
+    return { hS8, fgLogit: fgOut };
+  }
+}
+
+/** Parse flat `bg_bank_v5.bin` (`<II` T, D + int8[T*D] + float32[T]). */
+export function parseBgBankV5(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const T = dv.getUint32(0, true);
+  const D = dv.getUint32(4, true);
+  const hBytes = T * D;
+  const hS8 = new Int8Array(u8.buffer, u8.byteOffset + 8, hBytes);
+  const fg = new Float32Array(u8.buffer, u8.byteOffset + 8 + hBytes, T);
+  return { T, D, hS8, fg };
+}
+
+/** Exact port of `hark.v5_runtime.whisper_logmel80_v5_np` (with `local_agc=true` 0.32 s envelope AGC). */
 export class WhisperLogMel80Frontend {
   constructor(cfg) {
     this.nMels = cfg.n_mels;
     this.nFft = cfg.n_fft;
     this.hop = cfg.hop_length;
+    this.localAgc = cfg.local_agc !== false;
     this.window = decodeB64Float32(cfg.window);
     this.melFb = decodeB64Float32(cfg.mel_fb); // (80, 201) row-major
     this.fft = new FFT400();
@@ -293,27 +554,79 @@ export class WhisperLogMel80Frontend {
 
   compute(audio32k) {
     const S = audio32k.length;
-    let sumSq = 0.0;
-    for (let i = 0; i < S; i++) sumSq += audio32k[i] * audio32k[i];
-    const rms = Math.sqrt(sumSq / S + 1e-10);
-    const scale = Math.min(25.0, 0.1 / Math.max(rms, 1e-3));
-
-    // Reflect-pad by pad = nFft / 2 = 200 on both ends (matching torch.stft(center=True))
     const pad = this.nFft >> 1;
     const padded = new Float32Array(S + 2 * pad);
-    for (let i = 0; i < S; i++) {
-      let v = audio32k[i] * scale;
-      if (v < -1.0) v = -1.0;
-      else if (v > 1.0) v = 1.0;
-      padded[pad + i] = v;
+
+    if (this.localAgc) {
+      const k = Math.min(5120, Math.max(320, S));
+      const pL = k >> 1;
+      const pR = k - 1 - pL;
+      const sqLen = S + pL + pR;
+      const cs = new Float64Array(sqLen + 1);
+      const useReflect = S > Math.max(pL, pR);
+      for (let i = 0; i < sqLen; i++) {
+        let src;
+        if (i < pL) {
+          src = useReflect ? pL - i : 0;
+        } else if (i < pL + S) {
+          src = i - pL;
+        } else {
+          const over = i - (pL + S);
+          src = useReflect ? S - 2 - over : S - 1;
+        }
+        const v = audio32k[src];
+        cs[i + 1] = cs[i] + v * v;
+      }
+      const M = Math.floor((sqLen - k) / 320) + 1;
+      const gainLow = new Float32Array(M);
+      for (let m = 0; m < M; m++) {
+        const st = m * 320;
+        const envRms = Math.sqrt((cs[st + k] - cs[st]) / k + 1e-10);
+        gainLow[m] = Math.min(0.1 / Math.max(envRms, 3.5e-4), 64.0);
+      }
+      const ratio = M / S;
+      for (let i = 0; i < S; i++) {
+        let g;
+        if (M === 1) {
+          g = gainLow[0];
+        } else {
+          let x = (i + 0.5) * ratio - 0.5;
+          if (x <= 0.0) {
+            g = gainLow[0];
+          } else if (x >= M - 1) {
+            g = gainLow[M - 1];
+          } else {
+            const idx = Math.floor(x);
+            const frac = x - idx;
+            g = gainLow[idx] + (gainLow[idx + 1] - gainLow[idx]) * frac;
+          }
+        }
+        let v = audio32k[i] * g;
+        if (v < -1.0) v = -1.0;
+        else if (v > 1.0) v = 1.0;
+        padded[pad + i] = v;
+      }
+    } else {
+      let sumSq = 0.0;
+      for (let i = 0; i < S; i++) sumSq += audio32k[i] * audio32k[i];
+      const rms = Math.sqrt(sumSq / S + 1e-10);
+      const scale = Math.min(25.0, 0.1 / Math.max(rms, 1e-3));
+      for (let i = 0; i < S; i++) {
+        let v = audio32k[i] * scale;
+        if (v < -1.0) v = -1.0;
+        else if (v > 1.0) v = 1.0;
+        padded[pad + i] = v;
+      }
     }
+
+    // Reflect-pad by pad = nFft / 2 = 200 on both ends
     for (let i = 0; i < pad; i++) {
       padded[pad - 1 - i] = padded[pad + 1 + i];
       padded[pad + S + i] = padded[pad + S - 2 - i];
     }
 
     const totalFrames = 1 + Math.floor((padded.length - this.nFft) / this.hop);
-    const T = Math.max(1, totalFrames - 1); // stft[..., :-1] -> 200 frames for 32000 samples
+    const T = Math.max(1, totalFrames - 1); // 200 frames for 32000 samples
     const logSpec = new Float32Array(this.nMels * T);
     let maxVal = -Infinity;
 
@@ -346,20 +659,22 @@ export class WhisperLogMel80Frontend {
 
 const UTF8_ENCODER = new TextEncoder();
 
-export function normalizePhraseV4(text) {
-  return text
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}_\s']/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+export function normalizeUtf8Phrase(text) {
+  const s = text.normalize("NFKC").toLowerCase().trim();
+  let out = "";
+  for (const ch of s) {
+    if (/[\p{L}\p{N}']/u.test(ch)) {
+      out += ch;
+    } else if (ch === "-" || /\s/.test(ch)) {
+      out += " ";
+    }
+  }
+  return out.trim().replace(/\s+/g, " ");
 }
 
 export function encodeUtf8Bytes(text, maxLen = 64) {
-  const norm = normalizePhraseV4(text);
-  const raw = Array.from(UTF8_ENCODER.encode(norm))
-    .filter((b) => b >= 1 && b <= 255)
-    .slice(0, maxLen - 2);
+  const norm = normalizeUtf8Phrase(text);
+  const raw = Array.from(UTF8_ENCODER.encode(norm)).slice(0, maxLen - 2);
   return [BOS_ID, ...raw, EOS_ID];
 }
 
@@ -375,15 +690,15 @@ const VOWEL_SWAPS = {
   ä: "ou", ö: "ae", ü: "ao", å: "ei",
 };
 
-/** Exact JS port of `hark.v4_whisper_verifier.generate_char_foils`. */
+/** Exact JS port of `hark.v5_runtime.generate_char_foils_np`. */
 export function generateCharFoils(text, maxFoils = 8) {
-  const norm = normalizePhraseV4(text);
+  const norm = normalizeUtf8Phrase(text);
   if (!norm) return Array(maxFoils).fill("x");
   const foils = [];
   const seen = new Set([norm]);
 
   const add = (cand) => {
-    const c = normalizePhraseV4(cand);
+    const c = normalizeUtf8Phrase(cand);
     if (c.length >= 2 && !seen.has(c) && foils.length < maxFoils) {
       seen.add(c);
       foils.push(c);
@@ -494,36 +809,54 @@ export function quantizeUnitToInt8(vec, rows, dim) {
   return out;
 }
 
-/** Exact streaming port of `hark.v4_runtime.EspV4Decoder`. */
-export class EspV4Decoder {
-  constructor(qS8, sal, L, dim, fgWeight, threshold, { refractoryFrames = 40, skipPenalty = 0.25 } = {}) {
-    this.qS8 = qS8; // Int8Array(L * dim)
-    this.sal = sal; // Float32Array(L)
+/** Exact streaming port of `hark.v5_runtime.EspV5Decoder` (Gap-Viterbi + null + Z-cal + Peak-Hold). */
+export class EspV5Decoder {
+  constructor(
+    { qS8, sal, L, latDim, fgVetoScale, nullWeight = 0.0, nullS8 = null, calOffset = 0.0, calScale = 1.0, holdFrames = 4 },
+    { threshold = 0.0, useCalibration = true, refractoryFrames = 40, skipPenalty = 0.25 } = {}
+  ) {
+    this.qS8 = qS8;
+    this.sal = sal;
     this.L = L;
-    this.dim = dim;
-    this.fgWeight = fgWeight;
+    this.dim = latDim;
+    this.fgWeight = fgVetoScale;
+    this.nullWeight = nullWeight;
+    this.nullS8 = nullS8;
+    this.calOffset = calOffset;
+    this.calScale = Math.max(calScale, 1e-4);
+    this.useCalibration = Boolean(useCalibration);
+    this.minDur = Math.max(4, Math.floor(L / 2));
     this.threshold = threshold;
-    this.maxWin = Math.max(45, Math.min(115, Math.round(L * 6.5) + 25));
     this.refractory = refractoryFrames;
     this.skip = skipPenalty;
+    this.holdFrames = holdFrames;
+    this.retriggerMargin = this.useCalibration ? 0.4 : 0.08;
+    this.ringSize = 15;
     this.reset();
   }
 
   reset() {
-    this.val = new Float64Array(this.L).fill(-1e9);
-    this.start = new Int32Array(this.L);
-    this.best = new Float64Array(this.L).fill(-1e9);
-    this.cooldown = 0;
+    const G = this.ringSize;
+    this.ring = new Float64Array(this.L * G).fill(-1e9);
+    this.ringSt = new Int32Array(this.L * G);
     this.fgEma = 0.0;
     this.t = 0;
-    this.lastFinalScore = -Infinity;
+    this.cooldown = 0;
+    this.lastFireScore = -1e9;
+    this.holding = false;
+    this.holdLeft = 0;
+    this.peakT = 0;
+    this.peakStart = 0;
+    this.peakScore = -1e9;
   }
 
-  push(hS8, fgLogit, T) {
-    const { L, dim, qS8, sal, skip, maxWin } = this;
+  scoreTrace(hS8, fgLogit, T) {
+    const { L, dim, qS8, sal, skip, ringSize: G, ring, ringSt, nullWeight, nullS8 } = this;
     const invQ2 = 1.0 / (127.0 * 127.0);
-    const events = [];
-    let bestFrameScore = -Infinity;
+    const scores = new Float32Array(T);
+    scores.fill(-1e9);
+    const starts = new Int32Array(T);
+    const useNull = nullWeight > 0.0 && nullS8 !== null;
     let bestFrontier = 0;
 
     for (let fi = 0; fi < T; fi++) {
@@ -533,142 +866,209 @@ export class EspV4Decoder {
       this.fgEma = 0.92 * this.fgEma + 0.08 * fgLogit[fi];
       const e = this.fgEma;
       const fgLogsig = e >= 0.0 ? -Math.log1p(Math.exp(-e)) : e - Math.log1p(Math.exp(e));
+      const pos = t % G;
 
-      const nval = new Float64Array(L);
-      const nstart = new Int32Array(L);
-      const nbest = new Float64Array(L);
-
-      // Compute dot product for l = 0
-      let dot0 = 0;
-      for (let d = 0; d < dim; d++) dot0 += hS8[hOff + d] * qS8[d];
-      const s0 = dot0 * invQ2;
-      const w0 = sal[0];
-      const fresh0 = w0 * s0;
-      if (this.val[0] > -5e8 && t - this.start[0] <= maxWin) {
-        const nb0 = s0 > this.best[0] ? s0 : this.best[0];
-        if (w0 * nb0 >= fresh0) {
-          nval[0] = w0 * nb0;
-          nstart[0] = this.start[0];
-          nbest[0] = nb0;
-        } else {
-          nval[0] = fresh0;
-          nstart[0] = t;
-          nbest[0] = s0;
-        }
-      } else {
-        nval[0] = fresh0;
-        nstart[0] = t;
-        nbest[0] = s0;
+      let nullTerm = 0.0;
+      if (useNull) {
+        let nd = 0;
+        for (let d = 0; d < dim; d++) nd += hS8[hOff + d] * nullS8[d];
+        nullTerm = nullWeight * (nd * invQ2);
       }
 
-      let curFrontier = s0 > 0.28 ? 1 : 0;
+      let dot0 = 0;
+      for (let d = 0; d < dim; d++) dot0 += hS8[hOff + d] * qS8[d];
+      const s0 = dot0 * invQ2 - nullTerm;
+      ring[pos] = sal[0] * s0;
+      ringSt[pos] = t;
+
+      let curFrontier = s0 > 0.22 ? 1 : 0;
+
       for (let l = 1; l < L; l++) {
         let dot = 0;
         const qOff = l * dim;
         for (let d = 0; d < dim; d++) dot += hS8[hOff + d] * qS8[qOff + d];
-        const sl = dot * invQ2;
+        const sl = dot * invQ2 - nullTerm;
         const wl = sal[l];
+
+        const prevOff = (l - 1) * G;
         let bv = -1e9;
         let bs = t;
-        let bb = sl;
+        for (let k = 0; k < G; k++) {
+          const v = ring[prevOff + k];
+          if (v > bv) {
+            bv = v;
+            bs = ringSt[prevOff + k];
+          }
+        }
+        let bestVal = bv > -5e8 ? bv + wl * sl : -1e9;
+        let bestSt = bs;
 
-        if (this.val[l] > -5e8 && t - this.start[l] <= maxWin) {
-          let cv, cb;
-          if (sl > this.best[l]) {
-            cv = this.val[l] + wl * (sl - this.best[l]);
-            cb = sl;
-          } else {
-            cv = this.val[l];
-            cb = this.best[l];
+        if (l >= 2) {
+          const prev2Off = (l - 2) * G;
+          let bv2 = -1e9;
+          let bs2 = t;
+          for (let k = 0; k < G; k++) {
+            const v = ring[prev2Off + k];
+            if (v > bv2) {
+              bv2 = v;
+              bs2 = ringSt[prev2Off + k];
+            }
           }
-          if (cv > bv) {
-            bv = cv;
-            bs = this.start[l];
-            bb = cb;
+          if (bv2 > -5e8) {
+            const cand2 = bv2 + wl * sl - sal[l - 1] * skip;
+            if (cand2 > bestVal) {
+              bestVal = cand2;
+              bestSt = bs2;
+            }
           }
-        }
-        if (this.val[l - 1] > -5e8 && t - this.start[l - 1] <= maxWin) {
-          const cv = this.val[l - 1] + wl * sl;
-          if (cv > bv) {
-            bv = cv;
-            bs = this.start[l - 1];
-            bb = sl;
-          }
-        }
-        if (l >= 2 && this.val[l - 2] > -5e8 && t - this.start[l - 2] <= maxWin) {
-          const cv = this.val[l - 2] + wl * sl - sal[l - 1] * skip;
-          if (cv > bv) {
-            bv = cv;
-            bs = this.start[l - 2];
-            bb = sl;
+        } else if (l === 1) {
+          const cand1 = wl * sl - sal[0] * skip;
+          if (cand1 > bestVal) {
+            bestVal = cand1;
+            bestSt = t;
           }
         }
-        if (l === 1) {
-          const cv = wl * sl - sal[0] * skip;
-          if (cv > bv) {
-            bv = cv;
-            bs = t;
-            bb = sl;
-          }
-        }
-        nval[l] = bv;
-        nstart[l] = bs;
-        nbest[l] = bb;
-        if (bv > 0.12 && sl > 0.22) {
+
+        ring[l * G + pos] = bestVal;
+        ringSt[l * G + pos] = bestSt;
+        if (bestVal > 0.08 && sl > 0.18) {
           curFrontier = l + 1;
         }
       }
 
-      this.val = nval;
-      this.start = nstart;
-      this.best = nbest;
+      if (curFrontier > bestFrontier) bestFrontier = curFrontier;
 
-      let endSc = nval[L - 1];
-      let endSt = nstart[L - 1];
+      let endSc = ring[(L - 1) * G + pos];
+      let endSt = ringSt[(L - 1) * G + pos];
       if (L >= 3) {
-        const alt = nval[L - 2] - sal[L - 1] * skip;
+        const alt = ring[(L - 2) * G + pos] - sal[L - 1] * skip;
         if (alt > endSc) {
           endSc = alt;
-          endSt = nstart[L - 2];
+          endSt = ringSt[(L - 2) * G + pos];
         }
       }
-      const finalSc = endSc + this.fgWeight * fgLogsig;
-      this.lastFinalScore = finalSc;
-      if (finalSc > bestFrameScore) bestFrameScore = finalSc;
-      if (curFrontier > bestFrontier) bestFrontier = curFrontier;
+      if (endSc > -5e8 && t - endSt >= this.minDur) {
+        const rawSc = endSc + this.fgWeight * fgLogsig;
+        scores[fi] = this.useCalibration ? (rawSc - this.calOffset) / this.calScale : rawSc;
+        starts[fi] = endSt;
+      }
+    }
+    return { scores, starts, bestFrontier };
+  }
+
+  push(hS8, fgLogit, T) {
+    const t0 = this.t;
+    const { scores, starts, bestFrontier: rawFrontier } = this.scoreTrace(hS8, fgLogit, T);
+    const events = [];
+    let bestScore = -Infinity;
+    let bestFrontier = rawFrontier;
+
+    for (let i = 0; i < T; i++) {
+      const t = t0 + i;
+      const sc = scores[i];
+      const st = starts[i];
+      if (sc > -1e5 && sc > bestScore) bestScore = sc;
+
+      if (this.holding) {
+        if (sc > this.peakScore) {
+          this.peakScore = sc;
+          this.peakT = t;
+          this.peakStart = st;
+          this.holdLeft = this.holdFrames;
+        } else {
+          this.holdLeft -= 1;
+        }
+        if (this.holdLeft <= 0) {
+          events.push({ endFrame: this.peakT, startFrame: this.peakStart, score: this.peakScore });
+          bestFrontier = this.L;
+          this.lastFireScore = this.peakScore;
+          this.cooldown = this.refractory;
+          this.holding = false;
+        }
+        continue;
+      }
 
       if (this.cooldown > 0) {
         this.cooldown -= 1;
+        if (sc >= this.threshold && sc >= this.lastFireScore + this.retriggerMargin) {
+          this.holding = true;
+          this.holdLeft = this.holdFrames;
+          this.peakScore = sc;
+          this.peakT = t;
+          this.peakStart = st;
+        }
         continue;
       }
-      if (finalSc >= this.threshold && t - endSt >= Math.max(4, Math.floor(L / 2))) {
-        events.push({ endFrame: t, startFrame: endSt, score: finalSc });
-        bestFrontier = L;
-        this.cooldown = this.refractory;
+
+      if (sc >= this.threshold) {
+        if (this.holdFrames <= 0) {
+          events.push({ endFrame: t, startFrame: st, score: sc });
+          bestFrontier = this.L;
+          this.lastFireScore = sc;
+          this.cooldown = this.refractory;
+        } else {
+          this.holding = true;
+          this.holdLeft = this.holdFrames;
+          this.peakScore = sc;
+          this.peakT = t;
+          this.peakStart = st;
+        }
       }
     }
-    return { events, bestScore: bestFrameScore, frontier: bestFrontier };
+    return { events, bestScore, frontier: bestFrontier };
+  }
+
+  flush() {
+    if (this.holding) {
+      const ev = { endFrame: this.peakT, startFrame: this.peakStart, score: this.peakScore };
+      this.lastFireScore = this.peakScore;
+      this.cooldown = this.refractory;
+      this.holding = false;
+      return [ev];
+    }
+    return [];
   }
 }
 
-export function resolveV4Sensitivity(presets, sensitivity = "balanced") {
+function quantileSorted(sorted, q) {
+  const n = sorted.length;
+  if (n === 0) return 0.0;
+  const pos = q * (n - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(n - 1, lo + 1);
+  const frac = pos - lo;
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * frac;
+}
+
+export function resolveV5Sensitivity(presets, sensitivity = "balanced") {
   if (typeof sensitivity === "string" && presets[sensitivity]) {
     return { ...presets[sensitivity] };
   }
   const val = Math.max(0.0, Math.min(1.0, Number(sensitivity) || 0.5));
-  return {
-    s1_threshold: 0.35 - 0.03 * val,
-    v_weight: 0.5,
-    combined_threshold: 3.1 - 1.5 * val,
-    short_phrase_bonus: 0.25 - 0.1 * val,
-  };
+  const [lo, hi, t] =
+    val <= 0.5 ? ["strict", "balanced", val / 0.5] : ["balanced", "sensitive", (val - 0.5) / 0.5];
+  const a = presets[lo];
+  const b = presets[hi];
+  const out = {};
+  for (const k of Object.keys(a)) {
+    out[k] = a[k] + (b[k] - a[k]) * t;
+  }
+  return out;
 }
 
 /**
- * Compile any UTF-8 phrase into a Hark-v4 enrollment target using `query_compiler_v4.onnx`
- * (zero eSpeak, zero phonemes, all 8 languages natively!).
+ * Compile any UTF-8 phrase into a Hark v0.5 enrollment target:
+ * - Stage-1 `HKWPv5` query vectors + zero-shot background Z-calibration (`calOffset`, `calScale`)
+ * - Memoized Stage-2 cohort text encodings (`q_ctx, q_lat, q_sal, q_pad`) via `stage2_text_v5.onnx`
  */
-export async function enrollPhraseV4(phrase, language, config, ort, queryCompilerSession, sensitivity = "balanced") {
+export async function enrollPhraseV5(
+  phrase,
+  language,
+  config,
+  ort,
+  { qcSession, s2TextSession, espBin, bgBank },
+  sensitivity = "balanced"
+) {
   const clean = phrase.trim().replace(/\s+/g, " ");
   if (!clean) {
     throw new Error("Enter a wake phrase first.");
@@ -676,7 +1076,7 @@ export async function enrollPhraseV4(phrase, language, config, ort, queryCompile
   if (!/\p{L}/u.test(clean)) {
     throw new Error("Wake phrase must contain letters.");
   }
-  const norm = normalizePhraseV4(clean);
+  const norm = normalizeUtf8Phrase(clean);
   const fullToks = encodeUtf8Bytes(clean);
   if (fullToks.length < 4) {
     throw new Error("Wake phrase is too short (use at least 2 characters).");
@@ -684,19 +1084,19 @@ export async function enrollPhraseV4(phrase, language, config, ort, queryCompile
 
   const { Tensor } = ort;
   const tokInt64 = BigInt64Array.from(fullToks, (x) => BigInt(x));
-  const out = await queryCompilerSession.run({
+  const qcOut = await qcSession.run({
     token_ids: new Tensor("int64", tokInt64, [1, fullToks.length]),
     lengths: new Tensor("int64", BigInt64Array.from([BigInt(fullToks.length)]), [1]),
   });
 
   const latDim = config.stage1.lat_dim;
-  const fullLat = out.q_lat.data;
-  const fullSal = out.q_sal.data;
+  const fullLat = qcOut.q_lat.data;
+  const fullSal = qcOut.q_sal.data;
 
-  // Match hark.esp_v4_model.compile_hkwp4_packet exactly (keeps full token sequence).
-  const hasLegacyBosEos = fullToks.length >= 4 && fullToks[0] === 1 && fullToks[fullToks.length - 1] === 2;
-  const startIdx = hasLegacyBosEos ? 1 : 0;
-  const endIdx = hasLegacyBosEos ? fullToks.length - 1 : fullToks.length;
+  // Exact BOS=256 / EOS=257 stripping matching `OnnxEspV5Compiler.compile`
+  const hasBosEos = fullToks.length >= 4 && fullToks[0] === BOS_ID && fullToks[fullToks.length - 1] === EOS_ID;
+  const startIdx = hasBosEos ? 1 : 0;
+  const endIdx = hasBosEos ? fullToks.length - 1 : fullToks.length;
   const L = endIdx - startIdx;
 
   const qUse = fullLat.subarray(startIdx * latDim, endIdx * latDim);
@@ -708,8 +1108,44 @@ export async function enrollPhraseV4(phrase, language, config, ort, queryCompile
   }
   const normDen = Math.max(salSum, 1e-6);
   for (let i = 0; i < L; i++) sUse[i] /= normDen;
-
   const qS8 = quantizeUnitToInt8(qUse, L, latDim);
+
+  // Zero-Shot Background Z-Calibration matching `OnnxEspV5Compiler.compile`
+  let calOffset = 0.0;
+  let calScale = 1.0;
+  if (bgBank && bgBank.T > 0) {
+    const calDec = new EspV5Decoder(
+      {
+        qS8,
+        sal: sUse,
+        L,
+        latDim,
+        fgVetoScale: espBin.fgVetoScale,
+        nullWeight: espBin.nullWeight,
+        nullS8: espBin.nullS8,
+        calOffset: 0.0,
+        calScale: 1.0,
+        holdFrames: config.stage1.hold_frames ?? 4,
+      },
+      { threshold: 0.0, useCalibration: false }
+    );
+    const { scores } = calDec.scoreTrace(bgBank.hS8, bgBank.fg, bgBank.T);
+    const valid = [];
+    for (let i = 0; i < scores.length; i++) {
+      if (scores[i] > -1e5) valid.push(scores[i]);
+    }
+    if (valid.length >= 100) {
+      valid.sort((a, b) => a - b);
+      const qAnchor = valid.length >= 15000 ? 0.99 : 0.995;
+      const q95 = quantileSorted(valid, 0.95);
+      const qHi = quantileSorted(valid, qAnchor);
+      const q995 = quantileSorted(valid, 0.995);
+      calOffset = qHi;
+      calScale = Math.max(q995 - q95, 0.035);
+    }
+  }
+
+  // Stage-2 cohort text encoding (computed once on enroll & cached!)
   const foils = generateCharFoils(clean, config.stage2.cohort_size);
   const allSeqs = [fullToks, ...foils.map((f) => encodeUtf8Bytes(f))];
   const Lmax = Math.max(...allSeqs.map((s) => s.length));
@@ -721,9 +1157,13 @@ export async function enrollPhraseV4(phrase, language, config, ort, queryCompile
       allIds[i * Lmax + j] = BigInt(allSeqs[i][j]);
     }
   }
+  const s2TextOut = await s2TextSession.run({
+    token_ids: new Tensor("int64", allIds, [allSeqs.length, Lmax]),
+    lengths: new Tensor("int64", allLens, [allSeqs.length]),
+  });
 
-  const sensCfg = resolveV4Sensitivity(config.sensitivity_presets, sensitivity);
-  const shortGuard = L <= 6 ? sensCfg.short_phrase_bonus : 0.0;
+  const sensCfg = resolveV5Sensitivity(config.sensitivity_presets, sensitivity);
+  const shortGuard = norm.length <= 7 ? sensCfg.short_phrase_bonus : 0.0;
   const slug =
     clean
       .normalize("NFKD")
@@ -732,7 +1172,6 @@ export async function enrollPhraseV4(phrase, language, config, ort, queryCompile
       .replace(/[^a-z0-9]+/g, "_")
       .replace(/^_|_$/g, "") || "wake";
 
-  // Visual characters for UI alignment strip (grapheme-like display chars from normalized text)
   const displayChars = Array.from(norm);
 
   return {
@@ -745,12 +1184,20 @@ export async function enrollPhraseV4(phrase, language, config, ort, queryCompile
     latDim,
     qS8,
     sal: sUse,
-    packetBytes: 18 + 2 * L + ((16 - ((18 + 2 * L) % 16)) % 16) + L * latDim,
+    nullS8: espBin.nullS8,
+    nullWeight: espBin.nullWeight,
+    fgVetoScale: espBin.fgVetoScale,
+    calOffset,
+    calScale,
+    holdFrames: config.stage1.hold_frames ?? 4,
+    packetBytes: 32 + latDim + 4 * L + L * latDim,
     foils,
-    allIds,
-    allLens,
-    cohortRows: allSeqs.length,
-    cohortLmax: Lmax,
+    s2Text: {
+      q_ctx: { data: new Float32Array(s2TextOut.q_ctx.data), dims: Array.from(s2TextOut.q_ctx.dims) },
+      q_lat: { data: new Float32Array(s2TextOut.q_lat.data), dims: Array.from(s2TextOut.q_lat.dims) },
+      q_sal: { data: new Float32Array(s2TextOut.q_sal.data), dims: Array.from(s2TextOut.q_sal.dims) },
+      q_pad: { data: Uint8Array.from(s2TextOut.q_pad.data, (v) => (v ? 1 : 0)), dims: Array.from(s2TextOut.q_pad.dims) },
+    },
     s1Threshold: sensCfg.s1_threshold,
     vWeight: sensCfg.v_weight,
     combinedThreshold: Math.round((sensCfg.combined_threshold + shortGuard) * 10000) / 10000,

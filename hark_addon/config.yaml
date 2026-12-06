@@ -1,6 +1,6 @@
 name: "Hark Wake Word"
 description: "Type any wake phrase in 8 languages (DE, EN, SV, FR, ES, IT, NL, PL). No recordings, no training."
-version: "0.4.0-alpha"
+version: "0.5.0-alpha"
 # Prebuilt per-architecture images (built by .github/workflows/addon.yml); nothing is built on the device.
 image: "ghcr.io/pioborgelt/{arch}-hark-addon"
 slug: "hark_wakeword"
@@ -12,8 +12,10 @@ startup: services
 arch:
   - amd64
   - aarch64
-# Registers the Wyoming service with Home Assistant (needs the Supervisor API).
+# Registers the Wyoming service with Home Assistant (needs the Supervisor API)
+# and auto-syncs HKWPv5 wake-phrase packets to ESPHome Hark Stage-1 satellites.
 hassio_api: true
+homeassistant_api: true
 discovery:
   - wyoming
 # Home Assistant reaches the add-on over the internal network; no host port by default.
@@ -29,11 +31,14 @@ options:
   threads: 2
   log_near_misses: true
   save_debug_clips: false
+  esp_profile: "h208"
 schema:
   phrases:
-    # Optional language tag (de/en/sv/fr/es/it/nl/pl); Hark v0.4 reads text directly.
+    # Optional language tag (de/en/sv/fr/es/it/nl/pl); Hark reads text directly.
     - "match(^[^:]+(:(de|en|sv|fr|es|it|nl|pl))?$)"
   sensitivity: list(strict|balanced|sensitive)
   threads: int(1,8)
   log_near_misses: bool
   save_debug_clips: bool
+  # Stage-1 model size pushed to ESP32 satellites; must match the satellite firmware (Hark firmware uses h208).
+  esp_profile: list(h208|h144)

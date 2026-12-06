@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0-alpha
+
+- Zero-PyTorch Pure-ONNX INT8 + Pure-NumPy engine (~150 MB RAM, ~300 MB image instead of ~1.5 GB,
+  100% permissive Apache-2.0 / MIT / CC0 / CC-BY-4.0 weights).
+- New Hark v0.5 Stage 1 (`HKEV5I8`) with Gap-Viterbi, background-contrastive `null` subtraction,
+  zero-shot per-phrase Z-calibration (`HKWPv5`), and 80 ms Peak-Hold + Stage 2 local-RMS AGC.
+- Automatic `HKWPv5` Wi-Fi sync to ESP32-S3 satellites (`Voice PE` and `ReSpeaker Lite`) in Hark
+  Split Mode, with selectable `h208` / `h144` Stage 1 profile and recalibrated sensitivity presets.
+- Faster Split-Mode activation (~150–250 ms) with TCP burst coalescing and `TCP_NODELAY`.
+
 ## 0.4.0-alpha
 
 - New v0.4 engine: no more eSpeak or phoneme dictionary. Hark now reads your wake phrase directly

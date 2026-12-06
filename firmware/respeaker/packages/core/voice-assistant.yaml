@@ -143,11 +143,12 @@ voice_assistant:
   microphone:
     microphone: i2s_mics
     channels: 0
+    gain_factor: 4
   media_player: external_media_player
   micro_wake_word: mww
   use_wake_word: false
   noise_suppression_level: 0
-  auto_gain: 0 dbfs
+  auto_gain: 31 dbfs
   volume_multiplier: 1
   on_client_connected:
     - if:
@@ -191,7 +192,7 @@ voice_assistant:
   on_start:
     - if:
         condition:
-          lambda: return !id(hark_streaming_run);
+          lambda: return !id(hark_streaming_run) && !id(hark_split_run);
         then:
           - mixer_speaker.apply_ducking:
               id: media_mixing_input
@@ -272,7 +273,7 @@ interval:
           condition:
             and:
               - voice_assistant.connected:
-              - lambda: return !id(init_in_progress);
+              - lambda: return !id(init_in_progress) && !id(hark_split_mode);
               - not:
                   micro_wake_word.is_running:
           then:
@@ -319,7 +320,7 @@ script:
                 else:
                   - if:
                       condition:
-                        lambda: return id(hark_ha_mode);
+                        lambda: return id(hark_ha_mode) || id(hark_split_mode);
                       then:
                         - script.execute:
                             id: hark_device_wake_word

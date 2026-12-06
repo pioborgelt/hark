@@ -24,6 +24,7 @@ packages:
   respeaker_lite_hardware: !include ../packages/respeaker-lite/hardware.yaml
   lite_device: !include ../packages/lite/device.yaml
   hark_streaming: !include ../packages/core/hark-streaming.yaml
+  hark_stage1: !include ../packages/core/hark-stage1.yaml
 
 esphome:
   name: hark-respeaker
@@ -36,6 +37,7 @@ esphome:
     version: ${hark_fw_version}
 
 wifi:
+  power_save_mode: NONE
   on_connect:
     - script.execute: control_leds
 
@@ -55,12 +57,12 @@ update:
     source: ${hark_update_source}
 
 # ESPHome's voice_assistant with the Hark patch (firmware/patch_voice_assistant.py):
-# ignores a RUN_END that belongs to an earlier pipeline run
+# ignores a RUN_END that belongs to an earlier pipeline run, plus on-device Hark v0.5 Stage 1
 external_components:
   - source:
       type: local
       path: ../components
-    components: [voice_assistant]
+    components: [voice_assistant, hark_stage1]
 
 # Wi-Fi setup over USB (install page or web.esphome.io). No Bluetooth: re-enabling
 # BLE after a Wi-Fi drop crashed the Bluedroid stack during playback (2026-11-17).

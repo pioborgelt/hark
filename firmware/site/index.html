@@ -63,8 +63,8 @@
   <h1>Hark firmware for voice satellites</h1>
   <p class="lead">
     The stock firmware for your device with one extra setting: <strong>Wake word engine location</strong>.
-    Flip it to <em>In Home Assistant</em> and the satellite streams its microphone to Home Assistant,
-    so <a href="https://github.com/pioborgelt/hark">Hark</a> can listen for any wake phrase you type.
+    Pick <em>Hark Split (ESP32 Stage 1)</em> to run Hark's 543 KB INT8 first stage directly on the ESP32-S3 with
+    zero idle Wi-Fi streaming, or <em>In Home Assistant</em> to stream continuously for multiple phrases.
     Left on <em>On device</em>, it behaves identically to the original firmware.
   </p>
 
@@ -111,8 +111,10 @@
     <li>Add the <span class="dev-name">Voice PE</span> in Home Assistant (Settings &gt; Devices &amp; services, "Discovered") if it isn't there yet.</li>
     <li>On its device page, set <strong>Assistant</strong> to the assistant using Hark.
       Satellites don't follow the "preferred" assistant.</li>
-    <li>Set <strong>Wake word engine location</strong> to <strong>In Home Assistant</strong>.</li>
-    <li>Say your wake word, pause a beat, and speak your command.</li>
+    <li>Set <strong>Wake word engine location</strong> to <strong>Hark Split (ESP32 Stage 1)</strong>
+      (0% idle Wi-Fi; the Hark app automatically syncs your wake phrase over Wi-Fi) or
+      <strong>In Home Assistant</strong> (continuous streaming).</li>
+    <li>Say your wake word, wait for the chime, and speak your command.</li>
   </ol>
   <p class="small">
     Need the full walkthrough or hit a snag? Check the

@@ -11,8 +11,40 @@ import time
 
 import numpy as np
 
-from .audio import RATE, read_audio
-from .streaming import SUPPORTED_LANGUAGES, HarkEngine, parse_phrase_list, parse_phrase_spec
+from .phrases import SUPPORTED_LANGUAGES, parse_phrase_list, parse_phrase_spec
+
+RATE = 16000
+
+
+def read_audio(path: str) -> np.ndarray:
+    import soundfile as sf
+    from scipy.signal import resample_poly
+
+    x, rate = sf.read(path, dtype="float32", always_2d=True)
+    x = x.mean(axis=1)
+    if rate != RATE:
+        d = math.gcd(rate, RATE)
+        x = resample_poly(x, RATE // d, rate // d).astype(np.float32)
+    if not np.isfinite(x).all():
+        raise ValueError("non-finite audio")
+    return x
+
+
+def _build_engine(args: argparse.Namespace):
+    if getattr(args, "v5_release", None) or (not args.stage1 and not args.stage2):
+        from .v5_runtime import HarkV5Engine, resolve_v5_release_dir
+
+        profile = getattr(args, "esp_profile", "h208")
+        v5_dir = resolve_v5_release_dir(getattr(args, "v5_release", None), cache_dir=args.cache_dir, esp_profile=profile)
+        return HarkV5Engine(v5_dir, esp_profile=profile, verifier_threads=args.threads)
+    from .streaming import HarkEngine  # legacy v0.4 checkpoints (needs torch)
+
+    return HarkEngine(
+        stage1_checkpoint=args.stage1,
+        stage2_checkpoint=args.stage2,
+        threads=args.threads,
+        cache_dir=args.cache_dir,
+    )
 
 
 def _cmd_phones(args: argparse.Namespace) -> int:
@@ -32,12 +64,7 @@ def _cmd_phones(args: argparse.Namespace) -> int:
 
 def _cmd_detect(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
-    engine = HarkEngine(
-        stage1_checkpoint=args.stage1,
-        stage2_checkpoint=args.stage2,
-        threads=args.threads,
-        cache_dir=args.cache_dir,
-    )
+    engine = _build_engine(args)
     parsed = parse_phrase_list(args.phrases, default_language=args.language)
     targets = [
         engine.enroll(
@@ -96,12 +123,7 @@ def _cmd_listen(args: argparse.Namespace) -> int:
         return 2
 
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
-    engine = HarkEngine(
-        stage1_checkpoint=args.stage1,
-        stage2_checkpoint=args.stage2,
-        threads=args.threads,
-        cache_dir=args.cache_dir,
-    )
+    engine = _build_engine(args)
     parsed = parse_phrase_list(args.phrases, default_language=args.language)
     targets = [
         engine.enroll(
@@ -166,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="hark",
         description="Hark: Zero-shot phoneme-free multilingual streaming wake-word engine.",
     )
-    p.add_argument("--version", action="version", version="hark 0.4.0-alpha")
+    p.add_argument("--version", action="version", version="hark 0.5.0-alpha")
     sub = p.add_subparsers(dest="command", required=True)
 
     def _add_common(sp: argparse.ArgumentParser) -> None:
@@ -192,10 +214,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="strict | balanced | sensitive | float in [0.0, 1.0]",
         )
         sp.add_argument("--threshold", type=float, default=None, help="Explicit combined score threshold override")
-        sp.add_argument("--stage1", default=None, help="Optional Stage-1 checkpoint path")
-        sp.add_argument("--stage2", default=None, help="Optional Stage-2 verifier checkpoint path")
+        sp.add_argument("--v5-release", default=None, help="Zero-PyTorch Hark v0.5 Pure-ONNX release directory")
+        sp.add_argument("--esp-profile", choices=["h208", "h144"], default="h208", help="Hark v0.5 Stage-1 profile")
+        sp.add_argument("--stage1", default=None, help="Optional legacy Stage-1 .pt checkpoint path")
+        sp.add_argument("--stage2", default=None, help="Optional legacy Stage-2 .pt checkpoint path")
         sp.add_argument("--cache-dir", default=None, help="Model cache directory")
-        sp.add_argument("--threads", type=int, default=2, help="PyTorch CPU threads (default: 2)")
+        sp.add_argument("--threads", type=int, default=2, help="CPU inference threads (default: 2)")
         sp.add_argument("--chunk-ms", type=int, default=80, help="Streaming audio chunk size in ms (default: 80)")
         sp.add_argument("--quiet-near-miss", action="store_true", help="Suppress Stage-2 near-miss log lines")
 

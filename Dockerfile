@@ -15,8 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.5,<3"
-
 COPY pyproject.toml LICENSE README.md ./
 COPY hark ./hark
 
