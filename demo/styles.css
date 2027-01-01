@@ -810,6 +810,10 @@ input {
 }
 
 .footer-meta a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
   color: var(--ink-muted);
   transition: color 130ms ease;
 }
