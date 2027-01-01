@@ -91,6 +91,8 @@ for hit in stream.push(audio_float32_16khz):
     print("Triggered:", hit["phrase"])
 ```
 
+If a phrase is missed from across the room, pass `on_near_miss=print` to `create_stream`. Calls that print nothing never got past Stage 1. Lower its gate for that phrase with `engine.enroll("Elektra", s1_threshold_override=-0.9)` (the `balanced` preset uses `-0.6`). Stage 2 then checks more candidates, which costs some CPU.
+
 A word on picking phrases: multi-word phrases ("Hey Jarvis", "Hallo Computer", "Smart Mirror") and clear 2–3 syllable single words ("Elektra", "Computer", "Alexa", "Jarvis") both work great in v0.6. Just skip tiny one-syllable words like "Ey" or "Yo", unless you enjoy talking to your toaster by accident.
 
 ## Languages

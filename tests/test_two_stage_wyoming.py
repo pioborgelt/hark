@@ -111,6 +111,14 @@ def test_engine_enrollment_and_streaming(tiny_checkpoints):
     assert isinstance(evs, list)
 
 
+def test_legacy_enroll_applies_overrides(tiny_checkpoints):
+    s1_path, s2_path = tiny_checkpoints
+    eng = HarkEngine(stage1_checkpoint=s1_path, stage2_checkpoint=s2_path, threads=1)
+    target = eng.enroll("Okay Haus", language="de", s1_threshold_override=-2.5, v_weight_override=0.7)
+    assert target.s1_threshold == -2.5
+    assert target.v_weight == 0.7
+
+
 def test_cli_phones():
     assert cli_main(["phones", "Okay Haus:de", "Hey Jarvis:en"]) == 0
 

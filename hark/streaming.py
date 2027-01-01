@@ -589,7 +589,14 @@ class HarkEngine:
         sensitivity: str | float = "balanced",
         threshold_override: float | None = None,
         multi_pronunciation: bool = True,
+        s1_threshold_override: float | None = None,
+        v_weight_override: float | None = None,
     ):
+        """Compile a wake phrase.
+
+        `threshold_override` replaces the combined threshold of the preset, `s1_threshold_override` the
+        Stage-1 gate (lower = more candidates reach Stage 2), `v_weight_override` the Stage-2 weight.
+        """
         if self.is_v5:
             if language not in SUPPORTED_LANGUAGES:
                 raise ValueError(
@@ -601,6 +608,8 @@ class HarkEngine:
                 language=language,
                 sensitivity=sensitivity,
                 threshold_override=threshold_override,
+                s1_threshold_override=s1_threshold_override,
+                v_weight_override=v_weight_override,
             )
         if self.is_v4:
             from .v4_runtime import compile_v4_phrase, resolve_v4_sensitivity
@@ -611,6 +620,10 @@ class HarkEngine:
                     f"Unsupported language '{language}' (expected one of {SUPPORTED_LANGUAGES})"
                 )
             cfg = resolve_v4_sensitivity(sensitivity, threshold_override=threshold_override)
+            if s1_threshold_override is not None:
+                cfg["s1_threshold"] = float(s1_threshold_override)
+            if v_weight_override is not None:
+                cfg["v_weight"] = float(v_weight_override)
             norm = normalize_phrase_v4(phrase)
             if not norm:
                 raise ValueError(f"Empty wake phrase {phrase!r}")
@@ -651,6 +664,10 @@ class HarkEngine:
         from .text import encode, encode_multi
 
         cfg = resolve_sensitivity(sensitivity, threshold_override=threshold_override, v4=False)
+        if s1_threshold_override is not None:
+            cfg["s1_threshold"] = float(s1_threshold_override)
+        if v_weight_override is not None:
+            cfg["v_weight"] = float(v_weight_override)
         if language == "en" and multi_pronunciation:
             s1_seqs = encode_multi(phrase, "en", self.s1_vocab, self.s1_text_ver, "espeak-v1")
             s2_seqs = encode_multi(phrase, "en", self.s2_vocab, self.s2_text_ver, "espeak-v1")
